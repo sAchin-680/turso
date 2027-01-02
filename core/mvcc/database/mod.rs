@@ -6140,7 +6140,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Same as [`Self::read_from_table_or_index`], for a cursor that counts its work in
     /// `work`.
-    pub(crate) fn read_from_table_or_index_counted(
+    pub(super) fn read_from_table_or_index_counted(
         &self,
         tx_id: TxID,
         id: &RowID,
@@ -7126,7 +7126,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Records that the exclusive transaction `tx_id` compacted the backing
     /// table of sequence `sequence_name` to the row of its newest allocation.
-    pub fn mark_sequence_compacted(
+    pub(crate) fn mark_sequence_compacted(
         &self,
         rules: &dyn crate::schema::ident::IdentRules,
         tx_id: TxID,
@@ -7143,7 +7143,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Whether the transaction `tx_id` compacted the backing table of sequence
     /// `sequence_name`, and no savepoint rollback undid it since then. See
     /// [`Self::mark_sequence_compacted`].
-    pub fn is_sequence_compacted(
+    pub(crate) fn is_sequence_compacted(
         &self,
         rules: &dyn crate::schema::ident::IdentRules,
         tx_id: TxID,

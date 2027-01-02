@@ -333,7 +333,7 @@ pub(crate) fn emit_disk_read_nextval(
         value: 1,
     });
     emit_backing_table_row_insert(program, cursor_id, seq, col_base, target_register, seq_name);
-    write.emit_compaction(program, seq, seq_name, target_register);
+    write.emit_compaction(program, seq, seq_name, old_value_reg, target_register);
 
     program.emit_insn(Insn::Close { cursor_id });
 
@@ -563,7 +563,7 @@ pub(super) fn emit_disk_advance_past(
     // non-CYCLE arm fires in the narrow case of an explicit-rowid INSERT
     // inside `BEGIN ... COMMIT` (MVCC exclusive → SKIPPED path) and is
     // otherwise skipped on the WRAPPED path.
-    write.emit_compaction(program, seq, seq_name, value_reg);
+    write.emit_compaction(program, seq, seq_name, col_value_reg, value_reg);
 
     // Mirror the watermark into `sqlite_sequence` ONLY when the
     // advance branch actually fired. If `value_reg` does not advance the
@@ -635,10 +635,14 @@ impl BackingTableWrite {
         program.preassign_label_to_next_insn(retry_top_label);
 
         program.emit_insn(Insn::SequenceBeginInnerTx {
-            db: database_id,
-            path_kind_reg,
-            saved_outer_reg,
-            read_only: false,
+            data: Box::new(SequenceBeginInnerTxData {
+                db: database_id,
+                namespace: namespace.id,
+                seq_name: seq_name.to_string(),
+                path_kind_reg,
+                saved_outer_reg,
+                read_only: false,
+            }),
         });
 
         program.emit_insn(Insn::OpenWrite {
@@ -659,12 +663,14 @@ impl BackingTableWrite {
     }
 
     /// Emits the compaction of the backing table after the insert of the
-    /// watermark row whose value is in `keep_value_reg`.
+    /// watermark row whose value is in `keep_value_reg`. `old_value_reg` has
+    /// the value of the prior watermark row, or NULL.
     fn emit_compaction(
         &self,
         program: &mut ProgramBuilder,
         seq: &Sequence,
         seq_name: &str,
+        old_value_reg: usize,
         keep_value_reg: usize,
     ) {
         // Inline backing-table compaction has two distinct cases:
@@ -695,6 +701,14 @@ impl BackingTableWrite {
         //         checkpoint-time `SeqCompactDriver` and a long-running
         //         workload would otherwise bloat the DB without bound.
         //
+        //       - SKIPPED path after an allocation (2) — an MVCC exclusive
+        //         outer tx that already allocated from this sequence. That
+        //         allocation compacted the table, so only the prior
+        //         watermark row is left: delete just that row, without a
+        //         scan. In MVCC each deleted row stays in the table as a
+        //         hidden key until the transaction ends, so a scan in each
+        //         nextval of one transaction is quadratic.
+        //
         //       - WRAPPED path (1) — MVCC autocommit or BEGIN CONCURRENT.
         //         Skip compaction; deleting the shared prior-watermark
         //         row would produce avoidable WW conflicts on the hot
@@ -706,16 +720,14 @@ impl BackingTableWrite {
         if seq.cycle {
             emit_backing_table_compaction(program, self.cursor_id, seq_name, keep_value_reg);
         } else {
-            let skip_compact_label = program.allocate_label();
-            // If path_kind_reg is truthy (== SEQ_PATH_WRAPPED), jump past
-            // the compaction loop; fall through and compact otherwise.
-            program.emit_insn(Insn::If {
-                reg: self.path_kind_reg,
-                target_pc: skip_compact_label,
-                jump_if_null: false,
-            });
-            emit_backing_table_compaction(program, self.cursor_id, seq_name, keep_value_reg);
-            program.preassign_label_to_next_insn(skip_compact_label);
+            emit_non_cycle_compaction(
+                program,
+                self.cursor_id,
+                seq_name,
+                self.path_kind_reg,
+                old_value_reg,
+                keep_value_reg,
+            );
         }
     }
 
@@ -818,7 +830,7 @@ pub(super) fn emit_autonomous_setval(
 /// Emit the compaction of the backing table of a non-CYCLE sequence after
 /// nextval or advance_past inserted the watermark row `new_value_reg`. It
 /// depends on the path kind in `path_kind_reg` that `SequenceBeginInnerTx`
-/// chose; see the comment in [`emit_disk_read_nextval`]. `old_value_reg`
+/// chose; see the comment in [`BackingTableWrite::emit_compaction`]. `old_value_reg`
 /// has the value of the prior watermark row, or NULL.
 fn emit_non_cycle_compaction(
     program: &mut ProgramBuilder,
@@ -903,6 +915,45 @@ fn emit_backing_table_compaction(
         pc_if_next: loop_top_label,
         fullscan: false,
         is_index: false,
+    });
+    program.preassign_label_to_next_insn(skip_label);
+}
+
+/// Emit bytecode that deletes the backing-table row whose `value` is in
+/// `old_value_reg`, the watermark row that a nextval or advance_past
+/// replaced. It deletes nothing when `old_value_reg` is NULL (the table was
+/// empty) or equal to `new_value_reg` (the new row replaced the old one).
+///
+/// It finds the row by its rowid, so it does not scan the table.
+fn emit_delete_old_watermark_row(
+    program: &mut ProgramBuilder,
+    cursor_id: usize,
+    seq_name: &str,
+    old_value_reg: usize,
+    new_value_reg: usize,
+) {
+    let skip_label = program.allocate_label();
+    program.emit_insn(Insn::IsNull {
+        reg: old_value_reg,
+        target_pc: skip_label,
+    });
+    program.emit_insn(Insn::Eq {
+        lhs: old_value_reg,
+        rhs: new_value_reg,
+        target_pc: skip_label,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
+    program.emit_insn(Insn::SeekRowid {
+        cursor_id,
+        src_reg: old_value_reg,
+        target_pc: skip_label,
+    });
+    program.emit_insn(Insn::Delete {
+        cursor_id,
+        table_name: seq_name.into(),
+        // Sequence compaction is internal bookkeeping, not a SQL row change.
+        is_part_of_update: true,
     });
     program.preassign_label_to_next_insn(skip_label);
 }

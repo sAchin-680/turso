@@ -390,8 +390,8 @@ pub struct SequenceBeginInnerTxData {
     pub db: usize,
     pub namespace: NamespaceId,
     pub seq_name: String,
-    pub path_kind_reg: usize,
-    pub saved_outer_reg: usize,
+    pub(crate) path_kind_reg: usize,
+    pub(crate) saved_outer_reg: usize,
     /// The inner tx only reads: it also begins on a read-only
     /// connection, and the matching commit rolls it back.
     pub read_only: bool,
