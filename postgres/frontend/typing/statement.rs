@@ -26,6 +26,7 @@ use crate::typing::namespace::get_collation_name;
 use crate::typing::nodes::{self, dialect_type, select_common_typmod, typed};
 use crate::typing::oids::*;
 use crate::typing::typer::{StatementTyperState, TyperState};
+use turso_core::dialect::UsingJoinKind;
 use turso_core::Result;
 
 impl TyperState {
@@ -34,7 +35,7 @@ impl TyperState {
         TypeId(BOOLOID)
     }
 
-    /// Reads the strictness, volatility, leakproof flag and return type of `function` from
+    /// Reads the strictness, volatility, set flag and return type of `function` from
     /// pg_proc. [FunctionProperties::sequence] is always None here. Fails only for an id with no
     /// pg_proc row. Core's hook returns no Result, so the dialect asserts that this succeeds.
     pub(crate) fn function_info(&self, function: FunctionId) -> Result<FunctionProperties> {
@@ -48,7 +49,7 @@ impl TyperState {
         Ok(FunctionProperties {
             strict: procform.proisstrict,
             volatility,
-            leakproof: procform.proleakproof,
+            returns_set: procform.proretset,
             result: DialectType::plain(TypeId(procform.prorettype)),
             sequence: None,
         })
@@ -111,7 +112,8 @@ impl StatementTyperState {
     }
 
     /// Converts `expr` to the type of the column `target`.
-    /// Port of `transformAssignedExpr` and `cookDefault`.
+    /// Port of `transformAssignedExpr`, `cookDefault` and the conversion of
+    /// `transformPLAssignStmt`, which uses [CoercionContext::Plpgsql].
     /// Example: `INSERT INTO t (i) VALUES (2.5)` stores 3 in an int4 column.
     pub(crate) fn coerce_to_column(
         &mut self,
@@ -126,25 +128,39 @@ impl StatementTyperState {
         let mut parse = self.parse_state(context);
         let type_id = parse.expr_type(expr)?;
         let (attrtype, attrtypmod) = (target.ty.ty.id.0, target.ty.ty.modifier.0);
+        let ccontext = match target.kind {
+            AssignKind::NewRow => CoercionContext::Plpgsql,
+            AssignKind::Insert
+            | AssignKind::Update
+            | AssignKind::Default
+            | AssignKind::Generated => CoercionContext::Assignment,
+        };
         let node = std::mem::take(expr);
         let coerced = parse.coerce_to_target_type(
             node,
             type_id,
             attrtype,
             attrtypmod,
-            CoercionContext::Assignment,
+            ccontext,
             CoercionForm::ImplicitCast,
         )?;
         let Some(coerced) = coerced else {
-            let what = match target.kind {
-                AssignKind::Insert | AssignKind::Update => "expression",
-                AssignKind::Default | AssignKind::Generated => "default expression",
+            let (stored_in, what) = match target.kind {
+                AssignKind::Insert | AssignKind::Update => {
+                    (format!("column \"{}\"", target.column), "expression")
+                }
+                AssignKind::Default | AssignKind::Generated => (
+                    format!("column \"{}\"", target.column),
+                    "default expression",
+                ),
+                // transformPLAssignStmt names the variable that the assignment sets, and a
+                // column of NEW is a field of the variable NEW.
+                AssignKind::NewRow => ("variable \"new\"".to_string(), "expression"),
             };
             return Err(Report::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
                 format!(
-                    "column \"{}\" is of type {} but {what} is of type {}",
-                    target.column,
+                    "{stored_in} is of type {} but {what} is of type {}",
                     format_type_be(&parse, attrtype)?,
                     format_type_be(&parse, type_id)?
                 ),
@@ -299,7 +315,6 @@ impl StatementTyperState {
             UnifyKind::UnionAll => self.unify_set_operation(inputs, contexts, "UNION", true),
             UnifyKind::Intersect => self.unify_set_operation(inputs, contexts, "INTERSECT", false),
             UnifyKind::Except => self.unify_set_operation(inputs, contexts, "EXCEPT", false),
-            UnifyKind::JoinUsing => self.unify_join_using(inputs, contexts),
         }
     }
 
@@ -443,27 +458,27 @@ impl StatementTyperState {
         Ok(())
     }
 
-    /// Port of `buildMergedJoinVar`: converts the two JOIN USING columns to the merged type.
-    /// Example: `a JOIN b USING (x)` with an int2 `a.x` and an int8 `b.x` has an int8 `x`.
-    fn unify_join_using(
+    /// Port of `buildMergedJoinVar`: converts the two JOIN USING columns to their common type and
+    /// picks the value of the merged column.
+    /// Example: with an int4 `a.i` and a numeric `n.i`, `i` in `a JOIN n USING (i)` is `n.i`, so a
+    /// row with `n.i` 1.0 gives 1.0 and not 1.
+    pub(crate) fn merge_using_columns(
         &mut self,
-        inputs: &mut [&mut Expr],
-        contexts: &[&dyn ColumnTypes],
-    ) -> Result<ValueType> {
-        assert_eq!(inputs.len(), 2, "JOIN USING merges two columns");
-        let types = self.input_types(inputs, contexts)?;
+        left: &Expr,
+        right: &Expr,
+        join: UsingJoinKind,
+        context: &dyn ColumnTypes,
+    ) -> Result<Expr> {
+        let (mut cast_left, mut cast_right) = (left.clone(), right.clone());
+        let contexts = [context, context];
+        let types = self.input_types(&[&mut cast_left, &mut cast_right], &contexts)?;
         let outcoltype = self.typer.select_common_type(&types, Some("JOIN/USING"))?;
-        let outcoltypmod = select_common_typmod(
-            outcoltype,
-            contexts
-                .iter()
-                .copied()
-                .zip(inputs.iter().map(|input| &**input)),
-        )?;
-        for ((input, context), vartype) in inputs.iter_mut().zip(contexts).zip(types) {
-            let mut parse = self.parse_state(*context);
-            let node = std::mem::take(&mut **input);
-            **input = if vartype != outcoltype {
+        let outcoltypmod =
+            select_common_typmod(outcoltype, [(context, left), (context, right)].into_iter())?;
+        for (input, vartype) in [&mut cast_left, &mut cast_right].into_iter().zip(types) {
+            let mut parse = self.parse_state(context);
+            let node = std::mem::take(input);
+            *input = if vartype != outcoltype {
                 parse.coerce_type(
                     node,
                     vartype,
@@ -484,17 +499,20 @@ impl StatementTyperState {
             };
             parse.assign_expr_collations(input)?;
         }
-        let left = self.parse_state(contexts[0]).expr_collation(inputs[0])?;
-        let right = self.parse_state(contexts[1]).expr_collation(inputs[1])?;
-        if left != right {
-            // FIXME(pg-typer-hooks): the join kind decides the merged column's collation.
-            // The hook does not get the join kind, so refuse when the collations differ.
-            return Err(Report::unsupported(
-                "JOIN USING of columns with different collations is not supported",
-            )
-            .into());
-        }
-        Ok(value_type(outcoltype, outcoltypmod, left))
+        Ok(match join {
+            // Either column has the value. Prefer one that needs no cast.
+            UsingJoinKind::Inner if cast_left != *left && cast_right == *right => cast_right,
+            UsingJoinKind::Inner | UsingJoinKind::Left => cast_left,
+            UsingJoinKind::Right => cast_right,
+            UsingJoinKind::Full => {
+                let mut coalesce =
+                    Expr::Unresolved(Box::new(turso_ast::Unresolved::Coalesce(vec![
+                        cast_left, cast_right,
+                    ])));
+                self.type_node(&mut coalesce, context)?;
+                coalesce
+            }
+        })
     }
 
     fn input_types(
@@ -684,6 +702,7 @@ impl crate::typing::typer::ParseState<'_> {
                 | Typed::RowNullTest { .. }
                 | Typed::RowCompare { .. }
                 | Typed::Aggregate { .. }
+                | Typed::WindowFunc { .. }
                 | Typed::ArraySubLink { .. }
                 // The binder inlines such a call before this runs.
                 | Typed::InlinableCall { .. } => return Ok(true),
@@ -724,18 +743,20 @@ fn value_type(typid: Oid, typmod: i32, collation: Oid) -> ValueType {
 // FIXME(pg-composite): PostgreSQL computes a record value. Core has no stored
 // form for a record and fails with "row value misused".
 fn refuse_row_value(expr: &Expr) -> Result<()> {
-    let Expr::Typed(node) = expr else {
-        return Ok(());
-    };
-    match node.as_ref() {
-        Typed::Row { .. } => {
-            return Err(Report::unsupported("a row value as a value is not supported").into());
-        }
-        Typed::RowNullTest { .. } => return Ok(()),
+    match expr {
+        Expr::Typed(node) => match node.as_ref() {
+            Typed::Row { .. } => {
+                return Err(Report::unsupported("a row value as a value is not supported").into());
+            }
+            Typed::RowNullTest { .. } => return Ok(()),
+            _ => {}
+        },
+        // `(a, b) IN (subquery)` compares the fields of the row.
+        Expr::SubqueryResult { .. } => return Ok(()),
         _ => {}
     }
     let mut result = Ok(());
-    node.for_each_child(&mut |child| {
+    nodes::for_each_child(expr, &mut |child| {
         if result.is_ok() {
             result = refuse_row_value(child);
         }

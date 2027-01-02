@@ -26,6 +26,9 @@ pub enum Refusal<'a> {
     /// - `aggregates`: it has an aggregate. PostgreSQL refuses only that, and Turso refuses
     ///   both.
     GroupedRecursiveTerm { aggregates: bool },
+    /// The recursive term of a recursive CTE calls a window function or an aggregate with OVER.
+    /// SQLite never allows it. PostgreSQL runs it.
+    WindowInRecursiveTerm,
     /// An ORDER BY or GROUP BY position is out of range.
     /// - `compound`: the ORDER BY of a set operation.
     PositionNotInSelectList {
@@ -45,6 +48,22 @@ pub enum Refusal<'a> {
         window: bool,
         kind: super::SelfReference,
     },
+    /// A call with OVER in a clause where it is not allowed, such as `WHERE rank() OVER () = 1`.
+    /// - `alias`: the result column that has the call, when the clause names it by its alias.
+    WindowCallNotAllowed {
+        alias: Option<&'a str>,
+        clause: Option<&'static str>,
+    },
+    /// `OVER w` or `(w ...)` names a window that the WINDOW clause does not have. In the WINDOW
+    /// clause itself, only an earlier window counts.
+    MissingWindow { name: &'a str },
+    /// The WINDOW clause has two windows with this name. SQLite allows it.
+    DuplicateWindow { name: &'a str },
+    /// `(w ...)` writes a part that it cannot write, because it builds on the window `w`.
+    WindowOverride { window: &'a str, part: WindowPart },
+    /// A query with a window call has a subquery that reads an aggregate of the query. Example:
+    /// `SELECT (SELECT max(t.a)), rank() OVER () FROM t`. PostgreSQL can do it, Turso cannot.
+    OuterAggregateInWindowQuery { function: &'a str },
     /// No table in scope has `column`. `table` is the written qualifier, if any.
     MissingColumn {
         table: Option<&'a str>,
@@ -86,8 +105,14 @@ pub enum Refusal<'a> {
         columns: usize,
         values: usize,
     },
+    /// CREATE TABLE has two columns with the name `column`.
+    RepeatedTableColumn { column: &'a str },
     /// An INSERT gives the generated column `column` a value other than DEFAULT.
     InsertIntoGeneratedColumn { column: &'a str },
+    /// An UPDATE or an ON CONFLICT DO UPDATE sets the generated column `column`, to a value
+    /// other than DEFAULT when the dialect takes DEFAULT there
+    /// ([super::WriteFacts::update_sets_generated_columns_to_default]).
+    UpdateOfGeneratedColumn { column: &'a str },
     /// ALTER TABLE DROP COLUMN of a column that core cannot remove from the table, because
     /// of `reason`. PostgreSQL drops the column, and the constraints and indexes that use
     /// it. Turso fails with 0A000.
@@ -135,6 +160,18 @@ pub enum DropOfColumnReason<'a> {
     Check,
 }
 
+/// Why a window cannot build on another window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPart {
+    /// It has its own PARTITION BY.
+    PartitionBy,
+    /// Both windows have an ORDER BY.
+    OrderBy,
+    /// The other window has a frame. `only_parentheses` is true for `OVER (w)`, which works
+    /// without the parentheses.
+    Frame { only_parentheses: bool },
+}
+
 impl Refusal<'_> {
     /// SQLite's error for the refusal.
     pub fn sqlite_error(&self) -> LimboError {
@@ -145,10 +182,12 @@ impl Refusal<'_> {
             | Self::MissingColumn { .. }
             | Self::UnknownQualifier { .. } => LimboError::UndefinedColumn,
             Self::MissingRelation { .. } => LimboError::UndefinedTable,
+            Self::RepeatedTableColumn { .. } => LimboError::DuplicateColumn,
             Self::AmbiguousColumn { .. } | Self::AmbiguousTable { .. } => {
                 LimboError::AmbiguousColumn
             }
             Self::AggregateNotAllowed { .. }
+            | Self::OuterAggregateInWindowQuery { .. }
             | Self::AggregateOrWindowInSchemaExpr { window: false, .. } => {
                 LimboError::MisusedAggregate
             }
@@ -156,14 +195,23 @@ impl Refusal<'_> {
                 LimboError::MisusedWindowFunction
             }
             Self::PositionNotInSelectList { .. } => LimboError::InvalidColumnReference,
+            Self::MissingWindow { .. } => |name| LimboError::UndefinedObject {
+                kind: "window",
+                name,
+            },
             Self::CompoundColumnCount { .. }
             | Self::GroupedRecursiveTerm { .. }
+            | Self::WindowInRecursiveTerm
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
             | Self::SetValueCount { .. }
             | Self::ReservedObjectName { .. }
             | Self::InsertValueCount { .. }
-            | Self::InsertIntoGeneratedColumn { .. } => LimboError::ParseError,
+            | Self::InsertIntoGeneratedColumn { .. }
+            | Self::UpdateOfGeneratedColumn { .. }
+            | Self::DuplicateWindow { .. }
+            | Self::WindowOverride { .. }
+            | Self::WindowCallNotAllowed { .. } => LimboError::ParseError,
             Self::DropOfColumn {
                 reason: DropOfColumnReason::IndexExpression { .. },
                 ..
@@ -186,6 +234,9 @@ impl Refusal<'_> {
             ),
             Self::GroupedRecursiveTerm { .. } => {
                 "recursive aggregate queries not supported".to_string()
+            }
+            Self::WindowInRecursiveTerm => {
+                "cannot use window functions in recursive queries".to_string()
             }
             Self::PositionNotInSelectList {
                 clause,
@@ -212,6 +263,25 @@ impl Refusal<'_> {
                 "misuse of {} function",
                 if *window { "window" } else { "aggregate" }
             ),
+            Self::OuterAggregateInWindowQuery { function } => {
+                format!("misuse of aggregate: {function}()")
+            }
+            Self::MissingWindow { name } => name.to_string(),
+            Self::DuplicateWindow { name } => format!("duplicate window name: {name}"),
+            Self::WindowOverride { window, part } => {
+                let part = match part {
+                    WindowPart::PartitionBy => "PARTITION clause",
+                    WindowPart::OrderBy => "ORDER BY clause",
+                    WindowPart::Frame { .. } => "frame specification",
+                };
+                format!("cannot override {part} of window: {window}")
+            }
+            Self::WindowCallNotAllowed {
+                alias: Some(alias), ..
+            } => format!("misuse of aliased window function {alias}"),
+            Self::WindowCallNotAllowed { alias: None, .. } => {
+                "misuse of a window function".to_string()
+            }
             Self::MissingColumn {
                 table: Some(table),
                 column,
@@ -247,6 +317,7 @@ impl Refusal<'_> {
             Self::SetValueCount { columns, values } => {
                 format!("{columns} columns assigned {values} values")
             }
+            Self::RepeatedTableColumn { column } => format!("duplicate column name: {column}"),
             Self::ReservedObjectName { name } => {
                 format!("Object name reserved for internal use: {name}")
             }
@@ -260,6 +331,9 @@ impl Refusal<'_> {
             ),
             Self::InsertIntoGeneratedColumn { column } => {
                 format!("cannot INSERT into generated column \"{column}\"")
+            }
+            Self::UpdateOfGeneratedColumn { column } => {
+                format!("cannot UPDATE generated column \"{column}\"")
             }
             Self::DropOfConstraintIndex { .. } => {
                 "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"

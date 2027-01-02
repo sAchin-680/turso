@@ -28,6 +28,7 @@ use crate::schema::{
 use crate::storage::pager::CreateBTreeFlags;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::functions::{names_mangled_sequence, qualify_sequence_argument};
+use crate::translate::roles;
 use crate::translate::schema;
 use crate::translate::schema::{
     emit_delete_sequence_backing_table_row, emit_schema_entry, open_sqlite_schema_for_write,
@@ -1207,6 +1208,20 @@ pub(super) fn translate_create_sequence(
         ));
     }
 
+    // The errors have the order of PostgreSQL: the options, the role, the taken name. With IF NOT
+    // EXISTS the options come last, so that a taken name skips the statement whatever they say.
+    let sequence = Sequence::new(
+        normalized_name.clone(),
+        *start,
+        *increment,
+        *min_value,
+        *max_value,
+        cycle,
+    );
+    if sequence.is_err() && !if_not_exists {
+        return sequence.map(drop);
+    }
+    roles::check_create_in_schema(resolver, seq_name)?;
     if schema::relation_name_is_taken(resolver, namespace, &normalized_name, if_not_exists)? {
         return Ok(());
     }
@@ -1225,16 +1240,7 @@ pub(super) fn translate_create_sequence(
         );
     }
 
-    // Validate parameters early (gives immediate error instead of deferred)
-    let seq = Sequence::new(
-        normalized_name.clone(),
-        *start,
-        *increment,
-        *min_value,
-        *max_value,
-        cycle,
-    )?;
-
+    let seq = sequence?;
     let cmd_context = CmdContext::new(connection, resolver, database_id);
     // The statement has always opened sqlite_schema before it creates the
     // B-tree. A catalog that writes a row for the sequence finds the cursor
@@ -1372,16 +1378,19 @@ pub(super) fn translate_drop_sequence(
             name: normalized_name,
         });
     };
-    let dropped = crate::dialect::DroppedRelation::Sequence(&normalized_name);
-    let sequences = std::slice::from_ref(&normalized_name);
-    connection.dialect().checks().check_drop_of_used_relation(
+    connection.dialect().checks().check_removal(
         connection,
         namespace,
-        dropped,
-        &|| {
-            schema::refuse_drop_of_used_sequences(
-                resolver, connection, namespace, sequences, dropped,
-            )
+        crate::dialect::Removal::Sequence {
+            name: &normalized_name,
+            check_calls: &|| {
+                schema::refuse_drop_of_called_sequence(
+                    resolver,
+                    connection,
+                    namespace,
+                    &normalized_name,
+                )
+            },
         },
     )?;
     let database_id = namespace.database_id;

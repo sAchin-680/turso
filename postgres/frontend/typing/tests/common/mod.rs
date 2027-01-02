@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use crate::error::PgError;
 use crate::functions::{oid_function_call, FixedSession, Site};
 use crate::typing::{
     Builtins, Catalog, Environment, ForeignKeyOperators, SearchPath, StatementTyperState,
@@ -24,7 +25,8 @@ use turso_ast::{
     SubqueryType, TableInternalId, TypeId, TypeMod, Typed, UnaryOperator, Unresolved, ValueType,
 };
 use turso_core::alloc::{TursoFromIterator, ALLOC_ERR_MSG};
-use turso_core::{DialectError, LimboError, Numeric, Value, ValueBlob};
+use turso_core::dialect::UsingJoinKind;
+use turso_core::{LimboError, Numeric, Value, ValueBlob};
 use turso_pg_catalog::PgProc;
 
 /// The columns of test table `t`: name, type, typmod, collation.
@@ -155,6 +157,10 @@ impl ColumnTypes for Cx {
 
     fn subquery_outer_tables(&self, _subquery_id: TableInternalId) -> Vec<TableInternalId> {
         Vec::new()
+    }
+
+    fn subquery_calls_volatile_function(&self, _subquery_id: TableInternalId) -> bool {
+        false
     }
 }
 
@@ -687,9 +693,12 @@ fn render(expr: &Expr) -> String {
         Expr::NotNull(arg) => format!("(notnull {})", render(arg)),
         Expr::SubqueryResult {
             lhs: Some(lhs),
-            query_type: SubqueryType::In { tests, .. },
+            query_type: SubqueryType::In {
+                tests, row_test, ..
+            },
             ..
         } => {
+            let kind = if row_test.all_rows { "all" } else { "in" };
             let pair = |test: &ast::InSubqueryColumnTest, left: &Expr| {
                 format!(
                     "{} {} {} {}",
@@ -707,16 +716,22 @@ fn render(expr: &Expr) -> String {
                 _ => None,
             };
             match (tests.as_slice(), row_fields) {
-                // PostgreSQL's test is the AND of one `=` per field: `(a, b) IN (SELECT x, y ..)`.
+                // PostgreSQL's test is the AND of one `=` per field: `(a, b) IN (SELECT x, y ..)`,
+                // or the OR of one `<>` per field, or a row comparison for an order such as `<`.
                 (_, Some(args)) => {
                     let pairs: String = tests
                         .iter()
                         .zip(args)
                         .map(|(test, left)| format!(" ({})", pair(test, left)))
                         .collect();
-                    format!("(in_sublink_row{pairs})")
+                    let boolop = match row_test.columns {
+                        ast::SubqueryColumnTests::All => "and".to_string(),
+                        ast::SubqueryColumnTests::Any => "or".to_string(),
+                        ast::SubqueryColumnTests::Order(strategy) => format!("{strategy:?}"),
+                    };
+                    format!("({kind}_sublink_row {boolop}{pairs})")
                 }
-                ([test], _) => format!("(in_sublink {})", pair(test, lhs)),
+                ([test], _) => format!("({kind}_sublink {})", pair(test, lhs)),
                 _ => unreachable!("a left side that is not a row has one column test"),
             }
         }
@@ -976,7 +991,15 @@ fn render_typed(node: &Typed) -> String {
         } => {
             // The port computes no sort operator for an aggregate's ORDER BY (core picks it),
             // so the line has the sort keys and not their direction.
-            let order: Vec<Expr> = order_by.iter().map(|term| (*term.expr).clone()).collect();
+            // The typer also adds a key for DISTINCT, with NULLS LAST and no direction. PostgreSQL
+            // keeps it in aggdistinct, which the line does not have.
+            let order: Vec<Expr> = order_by
+                .iter()
+                .filter(|term| {
+                    term.order.is_some() || term.nulls != Some(turso_ast::NullsOrder::Last)
+                })
+                .map(|term| (*term.expr).clone())
+                .collect();
             // PostgreSQL keeps WITHIN GROUP's direct arguments apart. Its aggregated arguments
             // are the sort keys.
             let (direct, aggregated): (&[Expr], &[Expr]) = if *within_group {
@@ -1000,16 +1023,8 @@ fn render_typed(node: &Typed) -> String {
     }
 }
 
-/// The SQLSTATE, message, detail and hint of a typer error.
-pub(super) fn dialect_error(error: &LimboError) -> &DialectError {
-    match error {
-        LimboError::Dialect(error) => error,
-        other => panic!("the typer failed with no SQLSTATE: {other}"),
-    }
-}
-
 fn render_error(error: &LimboError) -> String {
-    let error = dialect_error(error);
+    let error = PgError::expect(error);
     let mut text = format!("ERROR {}: {}", error.code, error.message);
     if let Some(detail) = &error.detail {
         text.push_str(&format!(" | DETAIL: {detail}"));
@@ -1037,6 +1052,14 @@ pub(super) struct T {
     failures: RefCell<Vec<String>>,
     /// Whether [T::done] ran. A test that forgets it fails in `drop`.
     done: Cell<bool>,
+}
+
+/// What a function in FROM has after its call and its alias.
+#[derive(Default)]
+pub(super) struct FromColumns {
+    pub(super) ordinality: bool,
+    pub(super) aliases: Vec<ast::Name>,
+    pub(super) definitions: Vec<ast::ColumnDefinition>,
 }
 
 impl T {
@@ -1201,20 +1224,6 @@ impl T {
                         render_value_type(ty)
                     ))
                 }
-                [UnifyKind::JoinUsing] => {
-                    // PostgreSQL types the equality of the two columns before it merges them, so
-                    // the equality's error comes first. Core's typed_using_equality at #13887 does
-                    // the same.
-                    let mut equality = op("=", inputs[0].clone(), inputs[1].clone());
-                    typer.type_node(&mut equality, &CX)?;
-                    let (left, right) = inputs.split_at_mut(1);
-                    let ty = typer.unify(
-                        &mut [&mut left[0], &mut right[0]],
-                        &[&CX, &CX],
-                        UnifyKind::JoinUsing,
-                    )?;
-                    Ok(render_value_type(ty))
-                }
                 steps => {
                     assert_eq!(steps.len() + 1, inputs.len(), "one kind per set operation");
                     // Core's unify_compound_columns: each operation unifies all arms to its left.
@@ -1228,6 +1237,29 @@ impl T {
                     Ok(render_value_type(ty.expect("a set operation has two arms")))
                 }
             }
+        })();
+        self.compare("query", sql, "", result);
+    }
+
+    /// The type of `x` in `SELECT x FROM a <join> b USING (x)`, where `left` and `right` stand for
+    /// `a.x` and `b.x`.
+    pub(super) fn join_using(
+        &self,
+        sql: &str,
+        join: UsingJoinKind,
+        mut left: Expr,
+        mut right: Expr,
+    ) {
+        let mut typer = self.typer.statement();
+        let result = (|| {
+            bind(&mut typer, &mut left, &CX)?;
+            bind(&mut typer, &mut right, &CX)?;
+            // PostgreSQL types the equality of the two columns before it merges them, so the
+            // equality's error comes first. Core's typed_using_equality does the same.
+            let mut equality = op("=", left.clone(), right.clone());
+            typer.type_node(&mut equality, &CX)?;
+            let merged = typer.merge_using_columns(&left, &right, join, &CX)?;
+            Ok(render_value_type(typer.value_type(&merged, &CX)?))
         })();
         self.compare("query", sql, "", result);
     }
@@ -1350,6 +1382,28 @@ impl T {
 
     /// `SELECT 1 FROM t WHERE sql`, where `sql` is `left IN (SELECT columns FROM t)`.
     pub(super) fn sublink(&self, sql: &str, left: Expr, columns: &[&str]) {
+        self.sublink_case(sql, in_subquery(left), columns);
+    }
+
+    /// `SELECT 1 FROM t WHERE sql`, where `sql` is `left name ANY (SELECT columns FROM t)`, or ALL.
+    pub(super) fn quantified_sublink(
+        &self,
+        sql: &str,
+        name: &str,
+        all: bool,
+        left: Expr,
+        columns: &[&str],
+    ) {
+        let expr = unresolved(Unresolved::QuantifiedSubLink {
+            name: OperatorName::unqualified(name),
+            all,
+            left,
+            subquery: row_value_subquery(),
+        });
+        self.sublink_case(sql, expr, columns);
+    }
+
+    fn sublink_case(&self, sql: &str, mut expr: Expr, columns: &[&str]) {
         let cx = Cx {
             subquery: columns
                 .iter()
@@ -1357,7 +1411,6 @@ impl T {
                 .collect(),
         };
         let mut typer = self.typer.statement();
-        let mut expr = in_subquery(left);
         let result = (|| {
             bind(&mut typer, &mut expr, &cx)?;
             typer.finish_expr(
@@ -1475,14 +1528,13 @@ impl T {
         sql: &str,
         mut call: Expr,
         alias: Option<&str>,
-        columns: Option<ast::TableCallColumns>,
+        columns: Option<FromColumns>,
     ) {
         let mut typer = self.typer.statement();
         let result = (|| {
-            let Expr::FunctionCall { name, args, .. } = &mut call else {
+            let Expr::FunctionCall { args, .. } = &mut call else {
                 panic!("fromfunc takes a call");
             };
-            let name = name.as_str().to_string();
             for arg in args.iter_mut() {
                 bind(&mut typer, arg, &CX)?;
             }
@@ -1504,16 +1556,21 @@ impl T {
                 }));
             }
             typer.finish_expr(&mut call, ExprClauseKind::FromFunction, &CX)?;
-            let (table, columns) = typer.function_columns(
-                &call,
-                &name,
-                alias,
-                columns.as_ref(),
-                ExprClauseKind::FromFunction,
-                &CX,
-            )?;
+            let columns = columns.unwrap_or_default();
+            let rows_from = ast::RowsFrom {
+                calls: vec![ast::RowsFromCall {
+                    call,
+                    definitions: columns.definitions,
+                }],
+                alias: alias.map(|alias| ast::As::Elided(ast::Name::exact(alias.to_string()))),
+                ordinality: columns.ordinality,
+                aliases: columns.aliases,
+            };
+            let (table, columns) =
+                typer.function_columns(&rows_from, ExprClauseKind::FromFunction, &CX)?;
             let columns: Vec<String> = columns
                 .into_iter()
+                .flatten()
                 .map(|(name, ty)| format!("{name} {}", render_value_type(ty)))
                 .collect();
             Ok(format!("{table}: {}", columns.join(",")))
@@ -1744,7 +1801,7 @@ fn output_text(value: &Datum, ty: u32) -> String {
         Ok(Value::Text(text)) => text.as_str().to_string(),
         Ok(other) => panic!("the output function of type {ty} returned {other:?}"),
         Err(error) => {
-            let error = dialect_error(&error);
+            let error = PgError::expect(&error);
             format!("<{} {}>", error.code, error.message)
         }
     }
@@ -1768,6 +1825,21 @@ fn column_index(name: &str) -> usize {
         .unwrap_or_else(|| panic!("the table t has no column {name}"))
 }
 
+/// The subquery of `x < ANY (SELECT ..)`: name binding binds it as a row value.
+fn row_value_subquery() -> Expr {
+    Expr::SubqueryResult {
+        subquery_id: TableInternalId::default(),
+        lhs: None,
+        not_in: false,
+        query_type: SubqueryType::RowValue {
+            result_reg_start: 0,
+            num_regs: 1,
+            column: 0,
+            row_count_reg: None,
+        },
+    }
+}
+
 /// `left IN (SELECT ..)` as the binder hands it to the typer: the subquery's columns come from
 /// [Cx::subquery_columns].
 fn in_subquery(left: Expr) -> Expr {
@@ -1780,6 +1852,7 @@ fn in_subquery(left: Expr) -> Expr {
             affinity_str: Arc::new(String::new()),
             tests: Vec::new(),
             scan: false,
+            row_test: Default::default(),
         },
     }
 }

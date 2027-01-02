@@ -3,8 +3,7 @@ use crate::alloc::{
     TursoTryWithCapacityExt, TursoVecExt,
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
-use crate::dialect::{DependentObject, ScalarFuncContext, StatementTimes};
-use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
+use crate::dialect::{ScalarFuncContext, StatementTimes};
 use crate::function::{AccumulatorFunc, WindowFunc};
 use crate::io::TempFile;
 use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
@@ -20,7 +19,9 @@ use crate::schema::alter_table::{
     RewrittenView,
 };
 use crate::schema::ident::Ident;
-use crate::schema::{ForeignKey, Index, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
+use crate::schema::{
+    ForeignKey, Index, Schema, SqliteTriggerData, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME,
+};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::state_machine::StateMachine;
 use crate::storage::btree::{
@@ -49,7 +50,7 @@ use crate::vdbe::affinity::{
 };
 use crate::vdbe::hash_table::{HashEntry, HashTable, HashTableConfig, DEFAULT_MEM_BUDGET};
 use crate::vdbe::insn::{
-    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, Subprogram,
+    AlterColumnData, ConstraintInfo, FkCounterKind, HaltError, HaltOutcome, InsertFlags, Subprogram,
 };
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
@@ -78,11 +79,7 @@ use crate::{
     TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
 };
 use crate::{
-    error::{
-        LimboError, SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY,
-        SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_TRIGGER,
-        SQLITE_ERROR, SQLITE_FULL,
-    },
+    error::{ErrorAction, LimboError},
     function::{AggFunc, MathFunc, MathFuncArity, ScalarFunc, VectorFunc},
     translate::emitter::TransactionMode,
 };
@@ -3112,16 +3109,12 @@ pub(super) fn op_prev(
     Ok(InsnFunctionStepResult::Step)
 }
 
-#[expect(clippy::too_many_arguments)]
+/// Ends the program without an error.
 pub(crate) fn halt(
     program: &Program,
     state: &mut ProgramState,
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
-    err_code: usize,
-    description: &str,
-    on_error: HaltAction,
-    constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
     state.halt_in_progress = true;
     let mv_store = state.mv_store(connection).cloned();
@@ -3129,76 +3122,6 @@ pub(crate) fn halt(
     // halt() runs while the statement is still stepping, so it is always
     // counted in n_active_root_statements here.
     let can_autocommit_now = state.can_autocommit_now(connection, true);
-
-    if err_code > 0 {
-        vtab_rollback_all(connection)?;
-    }
-
-    // RAISE(IGNORE) signals the parent to skip the current row
-    if on_error == HaltAction::Ignore {
-        // RAISE(IGNORE) is not an error: the frame unwinds, but everything
-        // the trigger wrote before the RAISE is kept. Stage index-method
-        // writes now, exactly like the normal trigger-subprogram halt
-        // below, so the kept base rows keep their index entries too.
-        if program.is_trigger_subprogram() {
-            return_if_io!(state, index_method_stage_statement_all(state));
-        }
-
-        return Err(LimboError::RaiseIgnore.into());
-    }
-
-    let constraint_error = match err_code {
-        0 => None,
-        SQLITE_CONSTRAINT_PRIMARYKEY
-        | SQLITE_CONSTRAINT_UNIQUE
-        | SQLITE_CONSTRAINT_CHECK
-        | SQLITE_CONSTRAINT_NOTNULL
-        | SQLITE_CONSTRAINT_FOREIGNKEY
-        | SQLITE_CONSTRAINT_TRIGGER => Some(build_constraint_violation_error(
-            program,
-            state,
-            constraint_info,
-            err_code,
-            description,
-        )),
-        SQLITE_FULL => Some(LimboError::DatabaseFull),
-        // SQLITE_ERROR is a generic error (e.g. ALTER TABLE validation), not a constraint.
-        // SqlError displays bare like sqlite3_errmsg and abort() doesn't apply
-        // ON CONFLICT resolution to it.
-        SQLITE_ERROR => Some(LimboError::SqlError(description.to_string())),
-        _ => Some(LimboError::Constraint(format!(
-            "undocumented halt error code {description}"
-        ))),
-    };
-
-    if let Some(error) = constraint_error {
-        // The error carries the action of the Halt, and the program that
-        // aborts applies it (see `LimboError::error_action`). A FAIL error
-        // keeps the changes made before it, unless a foreign key violation
-        // replaces it, and the dispatch loop commits them in autocommit mode
-        // (see `Program::finish_pending_fail`).
-        let error = match (on_error, error) {
-            // A failed constraint keeps its action in the violation, so that
-            // the caller sees the same error whatever the conflict resolution
-            // is.
-            (HaltAction::Error(action), LimboError::ConstraintViolation(mut violation)) => {
-                violation.error_action = action;
-                LimboError::ConstraintViolation(violation)
-            }
-            (HaltAction::Error(action), error) => {
-                turso_assert!(
-                    action == ErrorAction::Abort,
-                    "only a constraint halt carries FAIL or ROLLBACK"
-                );
-                error
-            }
-            // A RAISE error (a trigger constraint, or an error outside a
-            // trigger).
-            (HaltAction::Raise(action), error) => LimboError::Raise(action, Box::new(error)),
-            (HaltAction::Ignore, _) => unreachable!("RAISE(IGNORE) returns above"),
-        };
-        return Err(error.into());
-    }
 
     tracing::trace!(
         "halt(auto_commit={}, can_autocommit_now={})",
@@ -3320,59 +3243,6 @@ pub(crate) fn halt(
         }
         Ok(InsnFunctionStepResult::Done)
     }
-}
-
-fn build_constraint_violation_error(
-    program: &Program,
-    state: &ProgramState,
-    info: Option<&ConstraintInfo>,
-    err_code: usize,
-    description: &str,
-) -> LimboError {
-    let (kind, message) = match err_code {
-        SQLITE_CONSTRAINT_PRIMARYKEY => (
-            ConstraintKind::PrimaryKey,
-            format!("UNIQUE constraint failed: {description}"),
-        ),
-        SQLITE_CONSTRAINT_UNIQUE => (
-            ConstraintKind::Unique,
-            format!("UNIQUE constraint failed: {description}"),
-        ),
-        SQLITE_CONSTRAINT_CHECK => (
-            ConstraintKind::Check,
-            format!("CHECK constraint failed: {description}"),
-        ),
-        SQLITE_CONSTRAINT_NOTNULL => (
-            ConstraintKind::NotNull,
-            format!("NOT NULL constraint failed: {description}"),
-        ),
-        SQLITE_CONSTRAINT_FOREIGNKEY => (ConstraintKind::ForeignKey, description.to_string()),
-        SQLITE_CONSTRAINT_TRIGGER => (ConstraintKind::Trigger, description.to_string()),
-        _ => (ConstraintKind::Other, description.to_string()),
-    };
-    let mut violation = ConstraintViolation::new(kind, message);
-    if let Some(info) = info {
-        violation.kind = info.kind;
-        violation.table_name = Some(info.table_name.as_str().to_string());
-        violation.constraint_name.clone_from(&info.constraint_name);
-        violation.index.clone_from(&info.index);
-        violation.column_names = info
-            .column_names
-            .iter()
-            .map(|name| name.as_str().to_string())
-            .collect();
-        if !program.hides_constraint_values {
-            violation.values = info
-                .violation_regs
-                .iter()
-                .map(|&reg| state.registers[reg as usize].get_value().clone())
-                .collect();
-            violation.row_values = info.row_values;
-        }
-        violation.foreign_key = info.foreign_key.as_deref().cloned();
-        violation.existing_row = program.checks_existing_rows;
-    }
-    LimboError::ConstraintViolation(Box::new(violation))
 }
 
 /// Call xCommit on all virtual tables that participated in the current transaction.
@@ -3676,34 +3546,12 @@ pub(super) fn op_halt(
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        Halt {
-            constraint_info,
-            err_code,
-            description,
-            on_error,
-            description_reg,
-        },
-        insn
-    );
-    // If description_reg is set, read the error message from that register at runtime
-    // (used by RAISE with expression-based error messages). Each statement
-    // ends with a Halt, so the static description is borrowed, not copied.
-    let desc = if let Some(reg) = description_reg {
-        std::borrow::Cow::Owned(state.registers[*reg as usize].get_value().to_string())
-    } else {
-        std::borrow::Cow::Borrowed(description.as_str())
-    };
-    halt(
-        program,
-        state,
-        connection,
-        pager,
-        *err_code,
-        &desc,
-        *on_error,
-        constraint_info.as_deref(),
-    )
+    load_insn!(Halt { outcome }, insn);
+    match outcome {
+        HaltOutcome::Done(_) => halt(program, state, connection, pager),
+        HaltOutcome::SkipRow => halt_and_skip_row(program, state),
+        HaltOutcome::Fail(error) => halt_with_error(program, state, connection, error),
+    }
 }
 
 pub(super) fn op_halt_if_null(
@@ -3711,44 +3559,69 @@ pub(super) fn op_halt_if_null(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    pager: &Arc<Pager>,
+    _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        HaltIfNull {
-            constraint_info,
-            target_reg,
-            err_code,
-            description,
-            on_error,
-        },
-        insn
-    );
+    load_insn!(HaltIfNull { target_reg, error }, insn);
     if matches!(state.registers[*target_reg].get_value(), Value::Null) {
-        halt(
-            program,
-            state,
-            connection,
-            pager,
-            *err_code,
-            description,
-            HaltAction::Error(*on_error),
-            constraint_info.as_deref(),
-        )
+        halt_with_error(program, state, connection, error)
     } else {
         state.pc += 1;
         Ok(InsnFunctionStepResult::Step)
     }
 }
 
-pub(super) fn op_row_security_violation(
-    _program: &Program,
-    _state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
+/// Ends a trigger program with RAISE(IGNORE), which signals the parent to skip
+/// the current row.
+fn halt_and_skip_row(program: &Program, state: &mut ProgramState) -> InsnResult {
+    state.halt_in_progress = true;
+    // RAISE(IGNORE) is not an error: the frame unwinds, but everything
+    // the trigger wrote before the RAISE is kept. Stage index-method
+    // writes now, exactly like the normal trigger-subprogram halt
+    // in `halt`, so the kept base rows keep their index entries too.
+    if program.is_trigger_subprogram() {
+        return_if_io!(state, index_method_stage_statement_all(state));
+    }
+    Err(LimboError::RaiseIgnore.into())
+}
+
+/// Ends the program with `error`. The error carries its action, and the
+/// program that aborts applies it (see `LimboError::error_action`). A FAIL
+/// error keeps the changes made before it, unless a foreign key violation
+/// replaces it, and the dispatch loop commits them in autocommit mode (see
+/// `Program::finish_pending_fail`).
+fn halt_with_error(
+    program: &Program,
+    state: &mut ProgramState,
+    connection: &Arc<Connection>,
+    error: &HaltError,
 ) -> InsnResult {
-    load_insn!(RowSecurityViolation { denial }, insn);
-    Err(LimboError::PermissionDenied(denial.clone()).into())
+    state.halt_in_progress = true;
+    vtab_rollback_all(connection)?;
+    let error = match error {
+        HaltError::Known(error) => error.clone(),
+        HaltError::Constraint {
+            info,
+            description,
+            action,
+        } => constraint_violation_error(program, state, info, description, *action),
+        HaltError::Raise {
+            message_reg,
+            action,
+            in_trigger,
+        } => {
+            let message = state.registers[*message_reg as usize].get_value();
+            LimboError::raise(message.to_string(), *action, *in_trigger)
+        }
+        HaltError::Dialect {
+            template,
+            start_reg,
+            count,
+        } => {
+            let values = *start_reg as usize..(*start_reg + *count) as usize;
+            LimboError::Dialect(template.fill(&state.registers[values]))
+        }
+    };
+    Err(error.into())
 }
 
 pub(super) fn op_check_permissions(
@@ -3762,17 +3635,6 @@ pub(super) fn op_check_permissions(
     crate::translate::roles::check_relation_permissions(connection, relation)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
-}
-
-pub(super) fn op_not_supported(
-    _program: &Program,
-    _state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(NotSupported { message }, insn);
-    Err(LimboError::NotSupported(message.clone()).into())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -8449,7 +8311,7 @@ pub(super) fn op_agg_inverse(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
@@ -8458,6 +8320,7 @@ pub(super) fn op_agg_inverse(
             col,
             delimiter: _,
             func,
+            restart_reg,
         },
         insn
     );
@@ -8466,6 +8329,17 @@ pub(super) fn op_agg_inverse(
         return op_window_inverse(state, *acc_reg, *col, win_func);
     }
     let func = func.expect_agg();
+    if let AggFunc::Dialect(aggregate) = func {
+        let restart_reg = restart_reg.expect("a dialect aggregate can fail to take a row out");
+        return op_agg_inverse_dialect(
+            state,
+            *acc_reg,
+            *col,
+            restart_reg.get(),
+            aggregate,
+            connection,
+        );
+    }
 
     // Run xInverse to undo a prior xStep when a row leaves the frame
     // from the left. min/max are handled separately using SQLite's
@@ -8481,6 +8355,40 @@ pub(super) fn op_agg_inverse(
     let payload = agg.payload_mut();
     inverse_agg_payload(func, arg, payload)?;
 
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// AggInverse for a dialect aggregate. When the aggregate cannot take the row out, sets
+/// `restart_reg` to 1.
+fn op_agg_inverse_dialect(
+    state: &mut ProgramState,
+    acc_reg: usize,
+    col: usize,
+    restart_reg: usize,
+    aggregate: &crate::dialect::DialectAggregate,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    let times = state.times_of_statement(connection);
+    let context = crate::dialect::CallContext {
+        site: &aggregate.site,
+        connection,
+        times,
+    };
+    // Take the state out, so that we can read the arguments while we change it.
+    let accumulator = std::mem::replace(
+        &mut *state.registers.write(acc_reg),
+        Register::Value(Value::Null),
+    );
+    let Register::Aggregate(AggContext::Dialect(mut group)) = accumulator else {
+        unreachable!("{accumulator:?} has no row to take out");
+    };
+    let args = &state.registers[col..col + aggregate.row_arguments()];
+    if group.0.remove(&context, args)? {
+        *state.registers.write(acc_reg) = Register::Aggregate(AggContext::Dialect(group));
+    } else {
+        state.registers.set_int(restart_reg, 1);
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -9201,39 +9109,49 @@ pub(super) fn op_agg_final(
     let func = func.expect_agg();
 
     if let AggFunc::Dialect(aggregate) = func {
-        crate::turso_assert_eq!(
-            acc_reg,
-            dest_reg,
-            "a dialect aggregate's state gives its value once"
-        );
         let times = state.times_of_statement(connection);
         let context = crate::dialect::CallContext {
             site: &aggregate.site,
             connection,
             times,
         };
-        let accumulator = std::mem::replace(
-            &mut *state.registers.write(acc_reg),
-            Register::Value(Value::Null),
-        );
-        let mut group = match accumulator {
-            Register::Aggregate(AggContext::Dialect(group)) => group.0,
-            // A group with no rows has the initial state.
-            Register::Value(Value::Null) => aggregate.func.start(&context)?,
-            other => unreachable!("{other:?} is not a dialect aggregate's state"),
-        };
-        let direct_args = match direct_args_reg {
-            Some(first) => &state.registers[first.get()..first.get() + aggregate.direct_count],
-            None => {
-                crate::turso_assert_eq!(
-                    aggregate.direct_count,
-                    0,
-                    "the direct arguments of an aggregate have registers"
-                );
-                &[]
+        let value = if matches!(insn, Insn::AggValue { .. }) {
+            // Do not take the state out. More rows can come after this value.
+            match &mut *state.registers.write(acc_reg) {
+                Register::Aggregate(AggContext::Dialect(group)) => group.0.value(&context)?,
+                // No rows in the frame, so use a new state.
+                Register::Value(Value::Null) => aggregate.func.start(&context)?.value(&context)?,
+                other => unreachable!("{other:?} is not a dialect aggregate's state"),
             }
+        } else {
+            crate::turso_assert_eq!(
+                acc_reg,
+                dest_reg,
+                "a dialect aggregate's state gives its value once"
+            );
+            let accumulator = std::mem::replace(
+                &mut *state.registers.write(acc_reg),
+                Register::Value(Value::Null),
+            );
+            let mut group = match accumulator {
+                Register::Aggregate(AggContext::Dialect(group)) => group.0,
+                // No rows in the group, so use a new state.
+                Register::Value(Value::Null) => aggregate.func.start(&context)?,
+                other => unreachable!("{other:?} is not a dialect aggregate's state"),
+            };
+            let direct_args = match direct_args_reg {
+                Some(first) => &state.registers[first.get()..first.get() + aggregate.direct_count],
+                None => {
+                    crate::turso_assert_eq!(
+                        aggregate.direct_count,
+                        0,
+                        "the direct arguments of an aggregate have registers"
+                    );
+                    &[]
+                }
+            };
+            group.finish(&context, direct_args)?
         };
-        let value = group.finish(&context, direct_args)?;
         value.check_length_limit()?;
         state.registers.set_value(dest_reg, value);
         state.pc += 1;
@@ -13641,12 +13559,6 @@ pub(super) fn op_sequence_commit_inner_tx(
             state.sequence_inner_tx_pending = None;
             conn.set_mv_tx_for_db(*db, saved_outer);
             // Bail out with Busy when the retry budget is exhausted.
-            // Routing this through `Insn::Halt { err_code: SQLITE_BUSY }`
-            // would land in `op_halt`'s constraint_error catch-all and be
-            // mis-wrapped as `LimboError::Constraint("undocumented halt
-            // error code ...")` — `halt()` is for permanent statement
-            // errors, not transient retryable ones. Returning Err here
-            // surfaces as a proper `LimboError::Busy` to the caller.
             state.sequence_inner_retry_count = state.sequence_inner_retry_count.saturating_add(1);
             // Mirror onto the connection so cross-statement observers (tests
             // asserting that the non-CYCLE hot path is conflict-free) can
@@ -15617,11 +15529,14 @@ pub(super) fn op_cast(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Regenerate trigger SQL from its in-memory fields to keep trigger.sql
-/// in sync after table/column renames. `table_qualifier` is the `db.` of the
-/// trigger's `ON db.t` as its SQL wrote it, which the new SQL has to keep.
+/// Regenerate trigger SQL from its in-memory fields and `commands`, the
+/// commands of its body, to keep the SQL of the trigger in sync after
+/// table/column renames. `table_qualifier` is the `db.` of the trigger's
+/// `ON db.t` as its SQL wrote it, which the new SQL has to keep.
 fn regenerate_trigger_sql(
     trigger: &crate::schema::Trigger,
+    when_clause: Option<&ast::Expr>,
+    commands: &[ast::TriggerCmd],
     table_qualifier: Option<Name>,
 ) -> String {
     use crate::translate::trigger::create_trigger_to_sql;
@@ -15644,8 +15559,8 @@ fn regenerate_trigger_sql(
         &trigger.event,
         &tbl_name,
         trigger.for_each_row,
-        trigger.when_clause.as_ref(),
-        &trigger.commands,
+        when_clause,
+        commands,
     )
 }
 
@@ -15672,22 +15587,29 @@ fn rewrite_trigger_for_table_rename(
     unqualified_names_table: bool,
     table_qualifiers: Option<&[String]>,
 ) {
-    let old_sql = trigger.sql.clone();
     // Keep `ON aux.t` qualified and `ON t` unqualified, as written.
     let table_qualifier = trigger.written_table_qualifier(conn.dialect().as_ref());
+    // A copy of the schema can share the data of the trigger. Thus the
+    // rename changes a copy of the condition and the commands, and the trigger
+    // gets new data.
+    let data = SqliteTriggerData::of(trigger);
+    let mut when_clause = data.when_clause.clone();
+    let mut commands = data.commands.clone();
     rewrite_trigger_table_refs(
         conn.ident_rules(),
-        trigger.when_clause.as_mut(),
-        &mut trigger.commands,
+        when_clause.as_mut(),
+        &mut commands,
         normalized_from,
         normalized_to,
         unqualified_names_table,
         table_qualifiers,
     );
-    let new_sql = regenerate_trigger_sql(trigger, table_qualifier);
-    if new_sql != old_sql {
-        trigger.sql = new_sql;
-    }
+    let sql = regenerate_trigger_sql(trigger, when_clause.as_ref(), &commands, table_qualifier);
+    trigger.catalog_data = Arc::new(SqliteTriggerData {
+        sql,
+        when_clause,
+        commands,
+    });
 }
 
 pub(super) fn op_rename_table(
@@ -15919,7 +15841,10 @@ pub(super) fn op_rename_table(
         let trigger_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
         for trigger_namespace in trigger_namespaces {
             for trigger_arc in schema.triggers_mut(trigger_namespace) {
-                if !sql_might_reference_identifier(&trigger_arc.sql, &normalized_from) {
+                if !sql_might_reference_identifier(
+                    &SqliteTriggerData::of(trigger_arc).sql,
+                    &normalized_from,
+                ) {
                     continue;
                 }
                 let trigger = Arc::make_mut(trigger_arc);
@@ -16016,7 +15941,10 @@ pub(super) fn op_rename_table(
             }
 
             for trigger_arc in schema.triggers_mut(NamespaceId::ROOT) {
-                if !sql_might_reference_identifier(&trigger_arc.sql, &normalized_from) {
+                if !sql_might_reference_identifier(
+                    &SqliteTriggerData::of(trigger_arc).sql,
+                    &normalized_from,
+                ) {
                     continue;
                 }
                 let trigger = Arc::make_mut(trigger_arc);
@@ -16121,26 +16049,6 @@ pub(super) fn op_drop_column(
     })??;
 
     conn.with_schema(*db, |schema| -> crate::Result<()> {
-        let dropped = format!(
-            "column {column_name} of table {}",
-            conn.dialect().relation_name_in_messages(
-                &conn,
-                schema,
-                *namespace,
-                &normalized_table_name
-            )
-        );
-        let dependents = views_broken_by_dropped_column(
-            &conn,
-            schema,
-            *db,
-            *namespace,
-            &normalized_table_name,
-            &dropped,
-        );
-        if !dependents.is_empty() {
-            return Err(LimboError::dependent_objects(dropped, dependents));
-        }
         for (view_name, view) in schema.views(*namespace) {
             let view_select_sql = select_from_view_sql(&conn, *db, schema, *namespace, view_name);
             let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
@@ -16155,48 +16063,6 @@ pub(super) fn op_drop_column(
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
-}
-
-/// A description of each view that the dialect says depends on `table` of
-/// `namespace` and that can no longer be prepared now that the table has
-/// lost a column. `dropped` names the column, as in `column c of table t`.
-fn views_broken_by_dropped_column(
-    conn: &Arc<Connection>,
-    schema: &crate::schema::Schema,
-    db: usize,
-    namespace: NamespaceId,
-    table: &str,
-    dropped: &str,
-) -> Vec<String> {
-    if db != MAIN_DB_ID {
-        return Vec::new();
-    }
-    conn.dialect()
-        .relation_dependents(schema, namespace, table)
-        .iter()
-        .rev()
-        .filter_map(|dependent| match &dependent.object {
-            DependentObject::View { namespace, name } => Some((dependent, *namespace, name)),
-            // The foreign keys that reference the table do not read its
-            // columns.
-            DependentObject::ForeignKey { .. } => None,
-        })
-        .filter(|(_, view_namespace, name)| {
-            let view_select_sql = select_from_view_sql(conn, db, schema, *view_namespace, name);
-            conn.prepare_sqlite(view_select_sql.as_str()).is_err()
-        })
-        .map(|(dependent, view_namespace, name)| {
-            if dependent.depends_on.0 == namespace && dependent.depends_on.1 == table {
-                let view_name =
-                    conn.dialect()
-                        .relation_name_in_messages(conn, schema, view_namespace, name);
-
-                format!("view {view_name} depends on {dropped}")
-            } else {
-                crate::translate::view::describe_dependent(conn, schema, dependent)
-            }
-        })
-        .collect()
 }
 
 /// SQL that selects from the view `view_name` of database `db`, named with
@@ -16713,10 +16579,14 @@ fn replace_trigger_sql(
         .trigger_mut(namespace, trigger_name)
         .expect("rewritten trigger should be in schema");
     let trigger = Arc::make_mut(trigger);
-    trigger.sql = sql.to_string();
     trigger.event = event;
-    trigger.when_clause = when_clause.map(|expr| *expr);
-    trigger.commands = commands;
+    // The trigger gets new data, because a copy of the schema can share the
+    // old data.
+    trigger.catalog_data = Arc::new(SqliteTriggerData {
+        sql: sql.to_string(),
+        when_clause: when_clause.map(|expr| *expr),
+        commands,
+    });
     Ok(())
 }
 
@@ -17058,12 +16928,12 @@ pub(super) fn op_fk_counter(
     load_insn!(FkCounter { count, counter }, insn);
     match counter {
         FkCounterKind::Statement => state.count_fk_immediate(count, |state, info| {
-            build_constraint_violation_error(
+            constraint_violation_error(
                 program,
                 state,
-                Some(info),
-                SQLITE_CONSTRAINT_FOREIGNKEY,
+                info,
                 "FOREIGN KEY constraint failed",
+                ErrorAction::Abort,
             )
         }),
         FkCounterKind::Transaction(counter) => {
@@ -17141,12 +17011,12 @@ pub(super) fn op_fk_restrict(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
-    let error = build_constraint_violation_error(
+    let error = constraint_violation_error(
         program,
         state,
-        constraint_info.as_deref(),
-        SQLITE_CONSTRAINT_FOREIGNKEY,
+        constraint_info,
         "FOREIGN KEY constraint failed",
+        ErrorAction::Abort,
     );
     // FIXME(pg-triggers): a RESTRICT key that the dialect checks before
     // actions fires during row execution, while PostgreSQL checks every key
@@ -17162,6 +17032,48 @@ pub(super) fn op_fk_restrict(
     state.record_fk_restrict(error);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// The error of the failed constraint `info`. See [HaltError::Constraint].
+fn constraint_violation_error(
+    program: &Program,
+    state: &ProgramState,
+    info: &ConstraintInfo,
+    description: &str,
+    action: ErrorAction,
+) -> LimboError {
+    let message = match info.kind {
+        ConstraintKind::PrimaryKey | ConstraintKind::Unique => {
+            format!("UNIQUE constraint failed: {description}")
+        }
+        ConstraintKind::Check => format!("CHECK constraint failed: {description}"),
+        ConstraintKind::NotNull => format!("NOT NULL constraint failed: {description}"),
+        ConstraintKind::ForeignKey
+        | ConstraintKind::Trigger
+        | ConstraintKind::Datatype
+        | ConstraintKind::Other => description.to_string(),
+    };
+    let mut violation = ConstraintViolation::new(info.kind, message);
+    violation.error_action = action;
+    violation.table_name = Some(info.table_name.as_str().to_string());
+    violation.constraint_name.clone_from(&info.constraint_name);
+    violation.index.clone_from(&info.index);
+    violation.column_names = info
+        .column_names
+        .iter()
+        .map(|name| name.as_str().to_string())
+        .collect();
+    if !program.hides_constraint_values {
+        violation.values = info
+            .violation_regs
+            .iter()
+            .map(|&reg| state.registers[reg as usize].get_value().clone())
+            .collect();
+        violation.row_values = info.row_values;
+    }
+    violation.foreign_key = info.foreign_key.as_deref().cloned();
+    violation.existing_row = program.checks_existing_rows;
+    LimboError::ConstraintViolation(Box::new(violation))
 }
 
 pub(super) fn op_hash_build(

@@ -12,7 +12,7 @@ use crate::types::IOResult;
 use crate::types::IOResultOr;
 use crate::IO;
 use crate::{
-    schema::{Column, Index, Schema, Table, Trigger, Type},
+    schema::{Column, Index, Schema, SqliteTriggerData, Table, Trigger, Type},
     types::{Value, ValueType},
     EncryptionOpts, LimboError, OpenFlags, Result,
 };
@@ -1674,22 +1674,6 @@ pub enum SchemaExprOwner<'a> {
     Trigger(&'a Trigger),
 }
 
-impl<'a> SchemaExprOwner<'a> {
-    /// The name of the table or view that the expression belongs to,
-    /// directly or through one of its indexes, triggers or policies.
-    pub(crate) fn relation_name(&self) -> &'a str {
-        match *self {
-            Self::ColumnDefault { table, .. }
-            | Self::GeneratedColumn { table, .. }
-            | Self::CheckConstraint { table, .. }
-            | Self::Policy { table, .. } => table.name(),
-            Self::Index(index) => &index.table_name,
-            Self::View(name) | Self::MaterializedView(name) => name,
-            Self::Trigger(trigger) => &trigger.table_name,
-        }
-    }
-}
-
 impl std::fmt::Display for SchemaExprOwner<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let column_name = |column: &Column| column.name.clone();
@@ -1908,9 +1892,7 @@ fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()> {
         | ast::Stmt::CreateSchema { .. }
         | ast::Stmt::CreateRole { .. }
         | ast::Stmt::DropRole { .. }
-        | ast::Stmt::CreateFunction { .. }
-        | ast::Stmt::DropFunction { .. }
-        | ast::Stmt::DialectCatalog { .. }
+        | ast::Stmt::DialectCatalog(_)
         | ast::Stmt::Grant(_)
         | ast::Stmt::CreatePolicy(_)
         | ast::Stmt::DropPolicy { .. }
@@ -2033,9 +2015,7 @@ mod visit_mut {
             | ast::Stmt::CreateSchema { .. }
             | ast::Stmt::CreateRole { .. }
             | ast::Stmt::DropRole { .. }
-            | ast::Stmt::CreateFunction { .. }
-            | ast::Stmt::DropFunction { .. }
-            | ast::Stmt::DialectCatalog { .. }
+            | ast::Stmt::DialectCatalog(_)
             | ast::Stmt::Grant(_)
             | ast::Stmt::CreatePolicy(_)
             | ast::Stmt::DropPolicy { .. }
@@ -2128,11 +2108,16 @@ mod visit_mut {
         V: FnMut(&mut ast::Expr) -> Result<()>,
     {
         visitor(expr)?;
-        if let ast::Expr::Subquery(select)
-        | ast::Expr::Exists(select)
-        | ast::Expr::InSelect { rhs: select, .. } = expr
-        {
-            visit_select_mut(select, visitor)?;
+        match expr {
+            ast::Expr::Subquery(select)
+            | ast::Expr::Exists(select)
+            | ast::Expr::InSelect { rhs: select, .. } => visit_select_mut(select, visitor)?,
+            ast::Expr::Unresolved(node) => {
+                if let ast::Unresolved::ArraySubLink(select) = &mut **node {
+                    visit_select_mut(select, visitor)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -2144,10 +2129,11 @@ pub(crate) fn visit_trigger<V: AstVisitor>(trigger: &Trigger, visitor: &mut V) -
     if visitor.report_target_tables() {
         visitor.trigger_table(trigger)?;
     }
-    if let Some(when_clause) = &trigger.when_clause {
+    let data = SqliteTriggerData::of(trigger);
+    if let Some(when_clause) = &data.when_clause {
         visit_expr_with_subqueries(when_clause, visitor)?;
     }
-    for command in &trigger.commands {
+    for command in &data.commands {
         visit_trigger_cmd(command, visitor)?;
     }
     Ok(())
@@ -2376,10 +2362,16 @@ fn visit_select_table<V: AstVisitor>(
         ast::SelectTable::Table(name, _, _) => visitor.table(name),
         ast::SelectTable::Select { select, .. } => visit_select(select, visitor),
         ast::SelectTable::Sub(from_clause, _) => visit_from_clause(from_clause, visitor),
-        ast::SelectTable::TableCall(name, args, _, _) => {
+        ast::SelectTable::TableCall(name, args, _) => {
             visitor.table_function(name)?;
             for arg in args {
                 visit_expr_with_subqueries(arg, visitor)?;
+            }
+            Ok(())
+        }
+        ast::SelectTable::RowsFrom(rows_from) => {
+            for call in &rows_from.calls {
+                visit_expr_with_subqueries(&call.call, visitor)?;
             }
             Ok(())
         }
@@ -2587,9 +2579,14 @@ where
 {
     match select_table {
         ast::SelectTable::Table(..) => {}
-        ast::SelectTable::TableCall(_, args, _, _) => {
+        ast::SelectTable::TableCall(_, args, _) => {
             for arg in args {
                 rewrite_expression_tree(arg, rewrite_expr)?;
+            }
+        }
+        ast::SelectTable::RowsFrom(rows_from) => {
+            for call in &mut rows_from.calls {
+                rewrite_expression_tree(&mut call.call, rewrite_expr)?;
             }
         }
         ast::SelectTable::Select { select, .. } => {
@@ -2775,35 +2772,6 @@ fn reject_cross_db_qualified_name(
         }
     }
     Ok(())
-}
-
-/// Returns true if the expression tree references a column whose name equals
-/// `col_name` without the case of its ASCII letters.
-pub(crate) fn check_expr_references_column(expr: &ast::Expr, col_name: &str) -> bool {
-    let mut found = false;
-    // The closure is infallible, so walk_expr cannot fail.
-    let _ = walk_expr(expr, &mut |e| {
-        if found {
-            return Ok(WalkControl::SkipChildren);
-        }
-        match e {
-            ast::Expr::Id(name) | ast::Expr::Name(name) => {
-                if name.as_str().eq_ignore_ascii_case(col_name) {
-                    found = true;
-                    return Ok(WalkControl::SkipChildren);
-                }
-            }
-            ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
-                if col.as_str().eq_ignore_ascii_case(col_name) {
-                    found = true;
-                    return Ok(WalkControl::SkipChildren);
-                }
-            }
-            _ => {}
-        }
-        Ok(WalkControl::Continue)
-    });
-    found
 }
 
 /// The expression of `SELECT <expr>` without FROM or any other clause.

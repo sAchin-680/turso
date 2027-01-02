@@ -16,7 +16,7 @@ use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_co
 use crate::types::IOResultOr;
 use crate::types::StrictType;
 use crate::types::{IOResult, ImmutableRecord};
-use crate::util::{is_builtin_strict_type, normalize_ident};
+use crate::util::{exprs_are_equivalent, is_builtin_strict_type, normalize_ident};
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::CursorID;
 use crate::{turso_assert, turso_debug_assert};
@@ -57,13 +57,10 @@ type ViewsMap = HashMap<String, Arc<View>>;
 #[derive(Debug, Clone)]
 pub struct Trigger {
     pub name: String,
-    pub sql: String,
     pub(crate) table_name: String,
     pub time: crate::ast::TriggerTime,
     pub event: crate::ast::TriggerEvent,
     pub(crate) for_each_row: bool,
-    pub(crate) when_clause: Option<crate::ast::Expr>,
-    pub commands: std::vec::Vec<crate::ast::TriggerCmd>,
     pub(crate) temporary: bool,
     /// For temp triggers that target a table in a specific database.
     /// - `None` — the trigger was created without a db qualifier and
@@ -77,6 +74,10 @@ pub struct Trigger {
     ///   `aux` is not attached). The trigger never fires against a
     ///   real db, which is the correct fail-safe behaviour.
     pub(crate) target_database_id: Option<usize>,
+    /// What the catalog that stores the trigger keeps for it. For a trigger
+    /// of `sqlite_schema`, this is a [`SqliteTriggerData`]. The code that
+    /// selects and fires triggers does not read it.
+    pub(crate) catalog_data: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 impl Trigger {
@@ -87,7 +88,7 @@ impl Trigger {
         &self,
         dialect: &dyn crate::dialect::Dialect,
     ) -> Option<ast::Name> {
-        match crate::dialect::parse_statement(dialect, &self.sql) {
+        match crate::dialect::parse_statement(dialect, &SqliteTriggerData::of(self).sql) {
             Ok(Some(ast::Cmd::Stmt(ast::Stmt::CreateTrigger { tbl_name, .. }))) => {
                 tbl_name.namespace
             }
@@ -96,30 +97,54 @@ impl Trigger {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         name: String,
-        sql: String,
         table_name: String,
         time: Option<crate::ast::TriggerTime>,
         event: crate::ast::TriggerEvent,
         for_each_row: bool,
-        when_clause: Option<crate::ast::Expr>,
-        commands: std::vec::Vec<crate::ast::TriggerCmd>,
         temporary: bool,
         target_database_id: Option<usize>,
+        catalog_data: Arc<dyn std::any::Any + Send + Sync>,
     ) -> Self {
         Self {
             name,
-            sql,
             table_name,
             time: time.unwrap_or(crate::ast::TriggerTime::Before),
             event,
             for_each_row,
-            when_clause,
-            commands,
             temporary,
             target_database_id,
+            catalog_data,
         }
+    }
+
+    /// A trigger of FOR EACH ROW, on the table `table_name` of a database that
+    /// is not temp, which the catalog of a dialect stores. `catalog_data` is
+    /// what the catalog keeps for it. The dialect gives it to core in
+    /// [crate::dialect::Dialect::table_triggers].
+    pub fn of_catalog(
+        name: String,
+        table_name: String,
+        time: crate::ast::TriggerTime,
+        event: crate::ast::TriggerEvent,
+        catalog_data: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        Self::new(
+            name,
+            table_name,
+            Some(time),
+            event,
+            true,
+            false,
+            None,
+            catalog_data,
+        )
+    }
+
+    /// What the catalog that stores the trigger keeps for it.
+    pub fn catalog_data(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self.catalog_data.as_ref()
     }
 }
 
@@ -129,7 +154,7 @@ use crate::ast::{
 };
 use crate::ast::{Cmd, CreateTableBody, Stmt};
 use crate::dialect::{
-    ConstraintIndexName, ForeignKeyColumnCountCheck, ForeignKeyComparison, ForeignKeyOrder,
+    ConstraintIndexName, ForeignKeyColumnsCheck, ForeignKeyComparison, ForeignKeyOrder,
 };
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::sync::Arc;
@@ -206,11 +231,13 @@ mod foreign_key_columns;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
+mod sqlite_trigger_data;
 pub mod stored_text;
 pub mod view;
 
 pub(crate) use foreign_key_columns::typed_key_column_comparison;
 pub use foreign_key_columns::{ForeignKeyColumn, ParentKeyColumn};
+pub use sqlite_trigger_data::SqliteTriggerData;
 
 /// A view the loader met, before it is built: its namespace,
 /// its SQL text and its root page.
@@ -1944,7 +1971,8 @@ impl Schema {
         }
     }
 
-    pub(crate) fn get_triggers_for_table(
+    /// The triggers of `sqlite_schema` on table `table_name` of `namespace`.
+    pub fn get_triggers_for_table(
         &self,
         namespace: NamespaceId,
         table_name: &str,
@@ -1969,32 +1997,44 @@ impl Schema {
     }
 
     pub(crate) fn copy_table_valued_functions(&mut self, source: &Schema) {
-        let source = source.namespace(NamespaceId::ROOT);
-        let objects = self.namespace_mut(NamespaceId::ROOT);
-        for (name, table) in &source.tables {
-            if matches!(table.as_ref(), Table::Virtual(vtab)
-                if vtab.kind == turso_ext::VTabKind::TableValuedFunction)
-            {
+        self.add_table_valued_functions(&source.table_valued_functions());
+    }
+
+    /// The table-valued functions of every namespace, each with its namespace.
+    pub(crate) fn table_valued_functions(
+        &self,
+    ) -> std::vec::Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)> {
+        self.namespaces
+            .iter()
+            .flat_map(|(namespace, objects)| {
                 objects
                     .tables
-                    .entry(name.clone())
-                    .or_insert_with(|| table.clone());
-            }
-        }
+                    .values()
+                    .filter_map(move |table| match table.as_ref() {
+                        Table::Virtual(vtab)
+                            if vtab.kind == turso_ext::VTabKind::TableValuedFunction =>
+                        {
+                            Some((*namespace, vtab.clone()))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect()
     }
 
     /// Adds each table-valued function of `table_valued_functions` whose name no table
-    /// of the schema has. A table-valued function has no row in `sqlite_schema`, so a
+    /// of its namespace has. A table-valued function has no row in `sqlite_schema`, so a
     /// schema that is built from the rows does not have it.
     pub(crate) fn add_table_valued_functions(
         &mut self,
-        table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
+        table_valued_functions: &[(NamespaceId, Arc<crate::vtab::VirtualTable>)],
     ) {
-        for vtab in table_valued_functions {
+        for (namespace, vtab) in table_valued_functions {
             let normalized_name = normalize_ident(self.ident_rules, &vtab.name);
-            if !self.has_table(NamespaceId::ROOT, &normalized_name) {
+            self.add_namespace_of_object(*namespace);
+            if !self.has_table(*namespace, &normalized_name) {
                 self.insert_table(
-                    NamespaceId::ROOT,
+                    *namespace,
                     normalized_name,
                     Arc::new(Table::Virtual(vtab.clone())),
                 );
@@ -2023,6 +2063,7 @@ impl Schema {
         namespace: NamespaceId,
         table: Arc<VirtualTable>,
     ) -> Result<()> {
+        self.add_namespace_of_object(namespace);
         self.check_object_name_conflict(namespace, &table.name, SchemaObjectType::Table)?;
         let name = normalize_ident(self.ident_rules, &table.name);
         self.namespace_mut(namespace)
@@ -3802,7 +3843,6 @@ impl Schema {
             namespace,
             Trigger::new(
                 trigger_name,
-                sql.to_string(),
                 // Store the bare (unquoted) table name. `Name::to_string()`
                 // renders the quoted form (`"t1"`), which then fails every
                 // schema lookup since `normalize_ident` does not strip quotes.
@@ -3811,10 +3851,13 @@ impl Schema {
                 time,
                 event,
                 for_each_row,
-                when_clause.map(|e| *e),
-                commands,
                 temporary,
                 target_database_id,
+                Arc::new(SqliteTriggerData {
+                    sql: sql.to_string(),
+                    when_clause: when_clause.map(|e| *e),
+                    commands,
+                }),
             ),
             table_name,
         )
@@ -4700,7 +4743,6 @@ impl TryClone for FromClauseSubquery {
             name: self.name.clone(),
             plan: self.plan.clone(),
             columns: self.columns.try_clone()?,
-            renamed_columns: self.renamed_columns.clone(),
             parenthesized_join_columns: self.parenthesized_join_columns.clone(),
             result_columns_start_reg: self.result_columns_start_reg,
             materialized_cursor_id: self.materialized_cursor_id,
@@ -4717,7 +4759,6 @@ impl TryClone for RecursiveCteInput {
         Ok(Self {
             name: self.name.clone(),
             columns: self.columns.try_clone()?,
-            renamed_columns: self.renamed_columns.clone(),
             rules: self.rules,
         })
     }
@@ -5117,22 +5158,26 @@ impl Table {
         }
     }
 
-    /// The name that the query gave column `index`. It differs from the name
-    /// of the column when the column is one of two columns of a subquery with
-    /// the same name: the later one is renamed, to `a:1` for `a`.
-    pub(crate) fn column_name_in_query(&self, index: usize) -> &str {
-        let renamed_columns = match self {
-            Self::FromClauseSubquery(subquery) => subquery.renamed_columns.as_slice(),
-            Self::RecursiveCteInput(input) => input.renamed_columns.as_slice(),
-            Self::BTree(_) | Self::Virtual(_) => &[],
+    /// Whether a later column has the name of column `index`, so that the name is ambiguous, in
+    /// a function or a subquery in FROM. PostgreSQL has such columns: both columns of
+    /// `unnest(a, b)` are named `unnest`, and both of `(SELECT 1 AS a, 2 AS a)` are named `a`.
+    /// It is false in SQLite, where the second column of the subquery is `a:1`
+    /// ([crate::dialect::NameFacts::repeated_columns_get_new_names]). It is also false for other
+    /// tables. In a CSV table with two columns `a`, `a` is the first one.
+    pub(crate) fn has_ambiguous_name(&self, index: usize) -> bool {
+        let name = &self.columns()[index].name;
+        let is_same = |other: &str| crate::schema::ident::same(self.ident_rules(), other, name);
+        let can_repeat_names = match self {
+            Self::Virtual(table) => {
+                matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_))
+            }
+            Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => true,
+            Self::BTree(_) => false,
         };
-        renamed_columns
-            .iter()
-            .find(|renamed| renamed.index == index)
-            .map_or_else(
-                || self.columns()[index].name.as_str(),
-                |renamed| renamed.name_in_query.as_str(),
-            )
+        can_repeat_names
+            && self.columns()[index + 1..]
+                .iter()
+                .any(|other| is_same(&other.name))
     }
 
     /// Whether each row has a row id that a statement can read.
@@ -5149,6 +5194,31 @@ impl Table {
             Self::FromClauseSubquery(subquery) => subquery.parenthesized_join_columns.as_deref(),
             _ => None,
         }
+    }
+
+    /// The column that USING merged in a parenthesized join, if it has the same value as the
+    /// column at `column_index`, or else `column_index`. Call it only in a dialect where USING
+    /// makes a new column ([crate::dialect::NameFacts::using_makes_new_column]).
+    /// Example: in `SELECT a.i, i FROM t CROSS JOIN (a JOIN b USING (i)) ORDER BY i`, both result
+    /// columns are `a.i`, so `i` is not ambiguous.
+    pub(crate) fn merged_column_with_same_value(&self, column_index: usize) -> usize {
+        let Self::FromClauseSubquery(subquery) = self else {
+            return column_index;
+        };
+        let (Some(join_columns), Plan::Select(select)) =
+            (&subquery.parenthesized_join_columns, &*subquery.plan)
+        else {
+            return column_index;
+        };
+        let values = &select.result_columns;
+        join_columns
+            .iter()
+            .zip(values)
+            .position(|(column, merged)| {
+                column.source.is_using()
+                    && exprs_are_equivalent(&merged.expr, &values[column_index].expr)
+            })
+            .unwrap_or(column_index)
     }
 
     pub fn columns(&self) -> &[Column] {
@@ -5746,7 +5816,7 @@ impl BTreeTable {
             root_page,
             supports_namespaces,
             rules,
-            ForeignKeyColumnCountCheck::WhenParsed,
+            ForeignKeyColumnsCheck::WhenParsed,
             constraint_index_name,
             typing,
         )
@@ -5881,7 +5951,7 @@ impl BTreeTable {
                 supports_namespaces,
                 rules,
                 // ALTER TABLE does not check the referenced table and columns.
-                ForeignKeyColumnCountCheck::WhenParsed,
+                ForeignKeyColumnsCheck::WhenParsed,
             )?;
             new_foreign_keys.push(Arc::new(fk));
         }
@@ -6115,10 +6185,6 @@ pub struct FromClauseSubquery {
     pub(crate) plan: Box<Plan>,
     /// The columns of the derived table.
     pub columns: Vec<Column>,
-    /// The columns whose name is not the name that the query gave them. It
-    /// is empty for a parenthesized join, whose `parenthesized_join_columns`
-    /// keep the names.
-    pub(crate) renamed_columns: Vec<RenamedColumn>,
     /// Source names for a parenthesized join. SQLite stores these in
     /// `ExprList_item.zEName` when `selectExpander` handles `SF_NestedFrom`.
     ///
@@ -6142,7 +6208,7 @@ pub struct FromClauseSubquery {
 /// Name data that an outer query can use through a parenthesized join.
 #[derive(Debug, Clone)]
 pub(crate) struct ParenthesizedJoinColumn {
-    /// The name that SQLite keeps for later name binding.
+    /// The name that later name binding uses.
     pub(crate) source: ParenthesizedJoinColumnSource,
     /// The ways in which an outer query can use this column.
     pub(crate) visibility: ParenthesizedJoinColumnVisibility,
@@ -6162,7 +6228,8 @@ pub(crate) enum ParenthesizedJoinColumnVisibility {
 /// The source name of a result column from a parenthesized join.
 #[derive(Debug, Clone)]
 pub(crate) enum ParenthesizedJoinColumnSource {
-    /// SQLite inserts one name that represents all copies merged by `USING`.
+    /// The column that `USING` merges. In SQLite it stands for all merged copies. In PostgreSQL it
+    /// is a new column of the join.
     Using { column_name: String },
     /// Turso keeps these names separate because quoted names can contain dots.
     /// SQLite's dot-separated string cannot represent those names.
@@ -6234,21 +6301,8 @@ impl ParenthesizedJoinColumnSource {
 pub struct RecursiveCteInput {
     pub name: String,
     pub columns: Vec<Column>,
-    /// The columns whose name is not the name that the query gave them.
-    pub(crate) renamed_columns: Vec<RenamedColumn>,
     /// The rules that compare the names of the columns.
     pub(crate) rules: &'static dyn IdentRules,
-}
-
-/// A column of a subquery whose name is not the name that the query gave it.
-/// Of two columns with the same name, the later one gets a suffix: the second
-/// `a` is `a:1`.
-#[derive(Debug, Clone)]
-pub(crate) struct RenamedColumn {
-    /// The position of the column among the columns of the subquery.
-    pub(crate) index: usize,
-    /// The name that the query gave the column.
-    pub(crate) name_in_query: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -6383,7 +6437,7 @@ fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<TextCollati
 
 /// `supports_namespaces` says whether the database supports namespaces, so that
 /// a foreign key may name the mangled name of a table of one.
-/// `fk_column_count_check` says when a foreign key whose column lists differ
+/// `fk_columns_check` says when a foreign key whose column lists differ
 /// in length is refused. `constraint_index_name` says how the indexes of the
 /// PRIMARY KEY and UNIQUE constraints of the table are named.
 #[expect(clippy::too_many_arguments)]
@@ -6393,7 +6447,7 @@ pub fn create_table(
     root_page: i64,
     supports_namespaces: bool,
     rules: &'static dyn IdentRules,
-    fk_column_count_check: ForeignKeyColumnCountCheck,
+    fk_columns_check: ForeignKeyColumnsCheck,
     constraint_index_name: ConstraintIndexName,
     typing: ColumnTyping<'_>,
 ) -> Result<BTreeTable> {
@@ -6484,7 +6538,7 @@ pub fn create_table(
                         foreign_keys.len(),
                         supports_namespaces,
                         rules,
-                        fk_column_count_check,
+                        fk_columns_check,
                     )?;
                     foreign_keys.try_push(Arc::new(fk))?;
                 } else if let ast::TableConstraint::Check { expr, source } = &c.constraint {
@@ -6662,7 +6716,7 @@ pub fn create_table(
                                 foreign_keys.len(),
                                 supports_namespaces,
                                 rules,
-                                fk_column_count_check,
+                                fk_columns_check,
                             )?;
                             foreign_keys.try_push(Arc::new(fk))?;
                         }
@@ -7031,15 +7085,6 @@ impl UniqueSet {
             .expect("the dialect names each PRIMARY KEY and UNIQUE constraint")
     }
 
-    /// Whether a column before `position` has the name of the column at
-    /// `position`. `rules` compare the column names.
-    pub(crate) fn names_before(&self, position: usize, rules: &dyn IdentRules) -> bool {
-        let name = &self.columns[position].name;
-        self.columns[..position]
-            .iter()
-            .any(|earlier| ident::same(rules, &earlier.name, name))
-    }
-
     /// Whether `other` has the same columns as this set, in the same order.
     /// `rules` compare the column names. This function does not compare the
     /// sort orders. A table keeps only the first of two such sets.
@@ -7063,7 +7108,7 @@ impl ForeignKey {
         decl_order: usize,
         supports_namespaces: bool,
         rules: &'static dyn IdentRules,
-        column_count_check: ForeignKeyColumnCountCheck,
+        columns_check: ForeignKeyColumnsCheck,
     ) -> Result<Self> {
         let ast::ColumnConstraint::ForeignKey {
             clause,
@@ -7072,8 +7117,7 @@ impl ForeignKey {
         else {
             unreachable!("from_column_constraint called with a constraint that is not REFERENCES");
         };
-        if column_count_check == ForeignKeyColumnCountCheck::WhenParsed && clause.columns.len() > 1
-        {
+        if columns_check == ForeignKeyColumnsCheck::WhenParsed && clause.columns.len() > 1 {
             crate::bail_parse_error!(
                 "foreign key on {} should reference only one column of table {}",
                 child_column,
@@ -7101,7 +7145,7 @@ impl ForeignKey {
         decl_order: usize,
         supports_namespaces: bool,
         rules: &'static dyn IdentRules,
-        column_count_check: ForeignKeyColumnCountCheck,
+        columns_check: ForeignKeyColumnsCheck,
     ) -> Result<Self> {
         let ast::TableConstraint::ForeignKey {
             columns,
@@ -7113,7 +7157,7 @@ impl ForeignKey {
         };
         // A REFERENCES clause without columns refers to the primary key of the
         // parent table. This function does not know the columns of that key.
-        if column_count_check == ForeignKeyColumnCountCheck::WhenParsed
+        if columns_check == ForeignKeyColumnsCheck::WhenParsed
             && !clause.columns.is_empty()
             && columns.len() != clause.columns.len()
         {
@@ -7202,37 +7246,6 @@ impl ForeignKey {
                 .is_some_and(|(pos, _)| updated_cols.get(pos))
         })
     }
-}
-
-/// What is wrong with the table or columns that a foreign key references.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForeignKeyTargetProblem<'a> {
-    /// No relation of any kind has the referenced name.
-    MissingRelation { relation: &'a str },
-    /// The referenced relation is a view, a materialized view or a sequence.
-    ViewOrSequence { relation: &'a str },
-    /// The referenced relation is an index.
-    Index { index: &'a str },
-    /// The referenced table is a virtual table, or a stored table read
-    /// through a virtual table overlay, so it has no plain B-tree to find
-    /// parent rows in.
-    VirtualTable { table: &'a str },
-    /// The foreign key names no referenced columns, and the referenced
-    /// table has no primary key.
-    NoPrimaryKey { table: &'a str },
-    /// A referenced column does not exist.
-    MissingColumn { column: &'a str },
-    /// The foreign key names a referenced column more than once.
-    RepeatedColumn,
-    /// The foreign key has a different number of columns than it references.
-    ColumnCountMismatch,
-    /// No primary key, unique constraint or unique index of the referenced
-    /// table has exactly the referenced columns. The table may have other
-    /// unique keys.
-    NoMatchingUniqueKey { table: &'a str },
-    /// A unique key of the referenced table has the referenced columns, but
-    /// only in another order, which foreign key enforcement cannot use.
-    ColumnsInOtherOrder { table: &'a str },
 }
 
 /// A single resolved foreign key where `parent_table == target`.
@@ -7800,15 +7813,6 @@ impl Column {
     #[inline]
     pub fn explicit_notnull(&self) -> bool {
         self.explicit_notnull
-    }
-
-    /// Returns an error if this column is a generated column.
-    /// `verb_phrase` should describe the operation, e.g. "INSERT into" or "UPDATE".
-    pub fn ensure_not_generated(&self, verb_phrase: &str, col_name: &str) -> Result<()> {
-        if !matches!(self.generated_type(), GeneratedType::NotGenerated) {
-            bail_parse_error!("cannot {} generated column \"{}\"", verb_phrase, col_name);
-        }
-        Ok(())
     }
 
     /// Returns an error if this is a `GENERATED ALWAYS AS IDENTITY` column.

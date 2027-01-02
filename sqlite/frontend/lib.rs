@@ -11,13 +11,13 @@ use std::sync::Arc;
 use turso_core::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
-    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, Dependent, DialectFacts,
-    DialectTyper, ExistsQuery, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog,
-    Visibility, SQLITE_FACTS,
+    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, DialectFacts,
+    DialectTyper, ExistsQuery, Refusal, Removal, ResultAliases, ScalarFuncContext, SqliteCatalog,
+    TriggerCondition, UsingColumnProblem, Visibility, SQLITE_FACTS,
 };
-use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Trigger};
+use turso_core::schema::{BTreeTable, ForeignKey, Schema, SqliteTriggerData, Trigger};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
-use turso_core::trigger_body::TriggerBodyBuilder;
+use turso_core::trigger_body::{FiringEvent, TriggerBodyBuilder};
 use turso_core::{
     Connection, Dialect, DialectChecks, Func, LimboError, NamespaceId, OpenOptions, Register,
     Result, ScalarFunc, Value,
@@ -32,6 +32,21 @@ pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
 pub struct SqliteDialect;
 
 impl Dialect for SqliteDialect {
+    fn table_triggers(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+        event: &FiringEvent<'_>,
+    ) -> Vec<Arc<Trigger>> {
+        // A SQLite database keeps its triggers in sqlite_schema.
+        schema
+            .get_triggers_for_table(namespace, table)
+            .filter(|trigger| event.fires(&trigger.event))
+            .cloned()
+            .collect()
+    }
+
     fn role_has_namespace_privilege(
         &self,
         _schema: &Schema,
@@ -45,15 +60,29 @@ impl Dialect for SqliteDialect {
 
     fn compile_trigger_body(
         &self,
+        _schema: &Schema,
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()> {
         // A SQLite trigger runs its commands in their order.
-        for command in &trigger.commands {
+        for command in &SqliteTriggerData::of(trigger).commands {
             let statement = trigger_cmd_to_stmt(command, builder);
             builder.append_statement(statement)?;
         }
         Ok(())
+    }
+
+    fn trigger_condition(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        trigger: &Trigger,
+    ) -> Result<Option<TriggerCondition>> {
+        // As in SQLite's codeRowTrigger, the names of the condition are
+        // resolved when the trigger fires, and not at CREATE TRIGGER.
+        let when_clause = SqliteTriggerData::of(trigger).when_clause.clone();
+        Ok(when_clause.map(TriggerCondition::Written))
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -143,25 +172,6 @@ impl Dialect for SqliteDialect {
 
     fn refusal_error(&self, refusal: Refusal<'_>) -> LimboError {
         refusal.sqlite_error()
-    }
-
-    fn relation_name_in_messages(
-        &self,
-        _connection: &Connection,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        name: &str,
-    ) -> String {
-        name.to_string()
-    }
-
-    fn relation_dependents(
-        &self,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _name: &str,
-    ) -> Vec<Dependent> {
-        Vec::new()
     }
 
     fn is_catalog_relation(&self, _name: &str) -> bool {
@@ -353,21 +363,39 @@ impl DialectChecks for SqliteDialect {
 
     /// SQLite accepts every foreign key target, without looking it up. A
     /// write with foreign keys on then fails with "foreign key mismatch".
-    fn check_foreign_key_target<'a>(
+    fn check_new_foreign_key(
         &self,
-        _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+        _schema: &Schema,
+        _key: &ForeignKey,
+        _table: &BTreeTable,
+        _references_new_table: bool,
+        _check_privilege: &dyn Fn(&[&str]) -> Result<()>,
     ) -> Result<()> {
         Ok(())
     }
 
-    fn check_drop_of_used_relation(
+    fn check_removal(
         &self,
         _connection: &Connection,
         _namespace: turso_core::NamespaceRef,
-        _dropped: turso_core::dialect::DroppedRelation<'_>,
-        sequence_uses: &dyn Fn() -> Result<()>,
+        removal: Removal<'_>,
     ) -> Result<()> {
-        sequence_uses()
+        match removal {
+            Removal::Sequence { check_calls, .. } => check_calls(),
+            Removal::Table(_)
+            | Removal::View(_)
+            | Removal::Index(_)
+            | Removal::Column { .. }
+            | Removal::AllRows(_) => Ok(()),
+        }
+    }
+
+    fn check_join_using_column(
+        &self,
+        _column: &str,
+        _problem: &dyn Fn() -> Option<UsingColumnProblem>,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// User tables are in the root namespace, and a statement may read the schema table.
@@ -384,11 +412,11 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    fn check_missing_key_column(&self, _column: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_repeated_key_column(&self, _column: &str, _is_primary_key: bool) -> Result<()> {
+    fn check_key_columns(
+        &self,
+        _new_table: Option<&BTreeTable>,
+        _key: &turso_core::schema::UniqueSet,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -414,26 +442,6 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    fn check_truncate(
-        &self,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _table: &str,
-        _dependents: &[Dependent],
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_index_removal(
-        &self,
-        _connection: &Connection,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _index: &Index,
-    ) -> Result<()> {
-        Ok(())
-    }
-
     fn check_column_change(
         &self,
         _table: &BTreeTable,
@@ -443,22 +451,19 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    fn check_column_removal(
-        &self,
-        _connection: &Connection,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _table: &BTreeTable,
-        _column_index: usize,
-    ) -> Result<()> {
-        Ok(())
-    }
-
     fn check_reads_sequence_as_relation(&self) -> Result<()> {
         Ok(())
     }
 
     fn check_set_row_subquery(&self, _reads_changed_rows: &dyn Fn() -> Result<bool>) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_second_row_of_scalar_subquery(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_do_update_of_written_row(&self) -> Result<()> {
         Ok(())
     }
 

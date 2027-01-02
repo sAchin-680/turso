@@ -427,7 +427,7 @@ fn test_pg_setting_change_stays_when_its_statement_is_reset_after_a_row(db: Temp
 }
 
 /// The SQLSTATE of the error of `sql`, from its prepare or from its run.
-fn sqlstate_of(conn: &PgConnection, sql: &str) -> String {
+pub(super) fn sqlstate_of(conn: &PgConnection, sql: &str) -> String {
     let error = match conn.prepare(sql) {
         Ok(mut stmt) => stmt.run_collect_rows().expect_err(sql),
         Err(error) => error,
@@ -675,6 +675,37 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
     ] {
         let stmt = conn.prepare(sql).unwrap();
         assert_eq!(stmt.get_column_name(0), expected, "{sql}");
+    }
+}
+
+/// `*` gives each column the name that its query gives it, also when two columns have one name.
+#[turso_macros::test(mvcc)]
+fn test_pg_star_keeps_repeated_column_names(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a integer)").unwrap();
+    for (sql, expected) in [
+        ("SELECT * FROM (SELECT 1 AS a, 2 AS a) s", ["a", "a"]),
+        ("SELECT s.* FROM (SELECT 1 AS a, 2 AS a) s", ["a", "a"]),
+        ("SELECT * FROM (SELECT * FROM t x, t y) s", ["a", "a"]),
+        ("SELECT * FROM (VALUES (1, 2)) s(a, a)", ["a", "a"]),
+        (
+            "WITH s AS (SELECT 1 AS a, 2 AS a) SELECT * FROM s",
+            ["a", "a"],
+        ),
+        (
+            "WITH RECURSIVE s(a, a) AS (SELECT 1, 2 UNION SELECT 1, 2 FROM s) SELECT * FROM s",
+            ["a", "a"],
+        ),
+        (
+            "SELECT * FROM (SELECT 1 AS \"a:1\", 2 AS a) s",
+            ["a:1", "a"],
+        ),
+    ] {
+        let statement = conn.prepare(sql).unwrap();
+        let names: Vec<_> = (0..statement.num_columns())
+            .map(|column| statement.get_column_name(column).into_owned())
+            .collect();
+        assert_eq!(names, expected, "{sql}");
     }
 }
 

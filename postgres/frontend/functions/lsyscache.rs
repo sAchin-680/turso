@@ -124,6 +124,9 @@ pub(crate) const HT_EQUAL_STRATEGY_NUMBER: i16 = 1;
 // The support function numbers of a B-tree and of a hash operator class
 // (`access/nbtree.h`, `access/hash.h`).
 pub(crate) const BTORDER_PROC: i16 = 1;
+/// The number of the B-tree support function `in_range`. It says if a value is inside a RANGE
+/// frame.
+pub(crate) const BTINRANGE_PROC: i16 = 3;
 pub(crate) const HASHSTANDARD_PROC: i16 = 1;
 const HASHEXTENDED_PROC: i16 = 2;
 
@@ -552,8 +555,10 @@ fn composite_properties(
     typrelid: Oid,
 ) -> Result<Properties> {
     // FIXME(pg-composite): PostgreSQL reads the columns of the row type of a
-    // table that a user created in pg_attribute, which has the built-in rows
-    // only here. A lookup of pg_attribute in TypeLookup replaces this refusal.
+    // table or a composite type that a user created in pg_attribute, which has
+    // the built-in rows only here. The fields of a composite type are in
+    // `CatalogLookup::relation_attributes`, and a lookup of the columns of a
+    // user's relation in TypeLookup replaces this refusal.
     if type_id >= FIRST_NORMAL_OBJECT_ID {
         return Err(Report::unsupported(format!(
             "comparison of values of composite type {} is not supported",
@@ -633,6 +638,8 @@ pub(crate) fn builtin_relation_attributes(relid: Oid) -> Vec<Attribute> {
         .map(|attr| Attribute {
             attname: attr.attname.to_string(),
             atttypid: attr.atttypid,
+            attcollation: attr.attcollation,
+            atttypmod: attr.atttypmod,
             attisdropped: attr.attisdropped,
         })
         .collect()
@@ -814,7 +821,7 @@ pub(super) fn get_opfamily_proc(opfamily: Oid, lefttype: Oid, righttype: Oid, pr
 /// operator `opno` is the `<` or the `>` of a type, with that type and the
 /// strategy number of the operator ([BT_LESS_STRATEGY_NUMBER] or
 /// [BT_GREATER_STRATEGY_NUMBER]). None when the operator orders nothing.
-pub(super) fn get_ordering_op_properties(opno: Oid) -> Option<(Oid, Oid, i16)> {
+pub(crate) fn get_ordering_op_properties(opno: Oid) -> Option<(Oid, Oid, i16)> {
     // PostgreSQL reads the rows in the order of the index on
     // (amopopr, amoppurpose, amopfamily) and takes the first that fits.
     let mut rows: Vec<_> = PG_AMOP.iter().filter(|amop| amop.amopopr == opno).collect();
@@ -1204,9 +1211,9 @@ fn print_typmod(
     Ok(format!("{typname}{}", typmodout(typmodout_oid, typmod)?))
 }
 
-/// `get_namespace_name`: the name of the schema of a type that exists. A
+/// `get_namespace_name`: the name of the schema of an object that exists. A
 /// built-in schema has the same name in every database.
-fn get_namespace_name(session: &dyn TypeLookup, nspid: Oid) -> Result<String> {
+pub(super) fn get_namespace_name(session: &dyn TypeLookup, nspid: Oid) -> Result<String> {
     if nspid < FIRST_NORMAL_OBJECT_ID {
         if let Some(row) = PgNamespace::by_oid(nspid) {
             return Ok(row.nspname.to_string());
@@ -1279,14 +1286,12 @@ fn type_row(session: &dyn TypeLookup, typid: Oid) -> Result<Option<TypeRow>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functions::tests::Raised;
     use crate::functions::FixedSession;
     use turso_pg_catalog::{PgAm, PG_TYPE};
 
-    fn code<T: std::fmt::Debug>(result: Result<T>) -> (&'static str, String) {
-        match result.unwrap_err() {
-            LimboError::Dialect(error) => (error.code, error.message),
-            other => panic!("{other:?}"),
-        }
+    fn code<T: std::fmt::Debug>(result: Result<T>) -> Raised {
+        result.unwrap_err().into()
     }
 
     fn oid_of(typname: &str) -> Oid {
