@@ -805,6 +805,7 @@ fn test_checkpoint_snapshot_ts_clamps_below_inflight_preparing() {
         .get(&inflight)
         .unwrap()
         .value()
+        .shared
         .state
         .store(TransactionState::Preparing(500));
     assert_eq!(
@@ -819,6 +820,7 @@ fn test_checkpoint_snapshot_ts_clamps_below_inflight_preparing() {
         .get(&inflight)
         .unwrap()
         .value()
+        .shared
         .state
         .store(TransactionState::Committed(500));
     assert_eq!(store.checkpoint_snapshot_ts(), 1000);
@@ -1324,9 +1326,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
     begin_ts: u64,
     state: TransactionState,
 ) -> Transaction<A> {
-    let state = state.into();
     Transaction {
-        state,
         tx_id,
         begin_ts,
         write_set: Mutex::new(WriteSet::new()),
@@ -1338,7 +1338,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: Arc::new(super::TxSharedState::new(state)),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         compacted_sequences: Mutex::new(HashSet::default()),
@@ -1517,7 +1517,15 @@ fn test_gc_keeps_finalized_tx_state_of_tx_still_in_txs() {
         }
     }
 
-    let commit_ts = match mvcc_store.txs.get(&tx_id).unwrap().value().state.load() {
+    let commit_ts = match mvcc_store
+        .txs
+        .get(&tx_id)
+        .unwrap()
+        .value()
+        .shared
+        .state
+        .load()
+    {
         TransactionState::Committed(ts) => ts,
         other => panic!("writer should be committed, got {other:?}"),
     };
@@ -1593,7 +1601,7 @@ fn test_commit_dependency_cascade_abort() {
     // Simulate tx 1 aborting and cascading to dependents
     let tx1 = txs.get(&1).unwrap();
     let tx1 = tx1.value();
-    tx1.state.store(TransactionState::Aborted);
+    tx1.shared.state.store(TransactionState::Aborted);
 
     // Add reader to txs so cascade can find it
     txs.insert(2, reader);
@@ -2225,6 +2233,7 @@ fn test_update_fails_when_speculatively_read_writer_aborts() {
                 .get(&writer)
                 .unwrap()
                 .value()
+                .shared
                 .state
                 .store(TransactionState::Preparing(ts));
         });
@@ -2426,6 +2435,7 @@ fn commit_dep_begin_preparing_writer(
             .get(&tx_id)
             .unwrap()
             .value()
+            .shared
             .state
             .store(TransactionState::Preparing(ts));
     });
@@ -2437,7 +2447,7 @@ fn commit_dep_begin_preparing_writer(
 fn commit_dep_finish_writer_commit(mvcc_store: &Arc<crate::MvStore>, writer_tx_id: TxID) {
     let writer_tx = mvcc_store.txs.get(&writer_tx_id).unwrap();
     let writer_tx = writer_tx.value();
-    let TransactionState::Preparing(end_ts) = writer_tx.state.load() else {
+    let TransactionState::Preparing(end_ts) = writer_tx.shared.state.load() else {
         panic!("writer should be preparing");
     };
     for entry in mvcc_store.rows.iter() {
@@ -2451,7 +2461,10 @@ fn commit_dep_finish_writer_commit(mvcc_store: &Arc<crate::MvStore>, writer_tx_i
             }
         }
     }
-    writer_tx.state.store(TransactionState::Committed(end_ts));
+    writer_tx
+        .shared
+        .state
+        .store(TransactionState::Committed(end_ts));
     for dep_tx_id in writer_tx.commit_dep_set.lock().drain() {
         if let Some(dep_tx_entry) = mvcc_store.txs.get(&dep_tx_id) {
             dep_tx_entry
@@ -2479,7 +2492,6 @@ fn commit_dep_read_committed(db: &MvccTestDbNoConn, ids: &[i64]) -> Vec<Option<R
 /// The implementation maintains the intended invariant for this scenario.
 #[test]
 fn transaction_display() {
-    let state = AtomicTransactionState::from(TransactionState::Preparing(20250915));
     let tx_id = 42;
     let begin_ts = 20250914;
 
@@ -2492,7 +2504,6 @@ fn transaction_display() {
     });
 
     let tx = Transaction {
-        state,
         tx_id,
         begin_ts,
         write_set,
@@ -2504,7 +2515,9 @@ fn transaction_display() {
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: Arc::new(super::TxSharedState::new(TransactionState::Preparing(
+            20250915,
+        ))),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         compacted_sequences: Mutex::new(HashSet::default()),

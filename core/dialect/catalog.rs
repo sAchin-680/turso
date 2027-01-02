@@ -3,7 +3,7 @@
 //! in-memory schema once the command is stored.
 
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
-use crate::dialect::{Dialect, SchemaStateRow};
+use crate::dialect::{ConstraintIndexName, Dialect, SchemaStateRow, TableChange};
 use crate::schema::{StoredBindFailure, UnbuiltViewsAndIndexes};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
@@ -39,6 +39,16 @@ pub trait Catalog: Send + Sync {
         ctx: &CmdContext<'_>,
         cmd: &CatalogCmd<'_>,
     ) -> Result<()>;
+
+    /// Emits the bytecode of a statement about an object that only this catalog knows, such as
+    /// PostgreSQL's `CREATE TYPE mood AS ENUM ('sad', 'ok')`. Core takes the write lock
+    /// and changes the schema cookie only for [`CatalogEffect::ChangesCatalog`].
+    fn emit_dialect_statement(
+        &self,
+        program: &mut ProgramBuilder,
+        ctx: &CmdContext<'_>,
+        statement: &ast::DialectStatement,
+    ) -> Result<CatalogEffect>;
 
     /// Emits the bytecode that stores what `statement` changes: roles,
     /// owners, privileges or policies. A catalog that stores none refuses
@@ -120,6 +130,45 @@ pub trait Catalog: Send + Sync {
         expression: SchemaExpression<'_>,
     ) -> Option<ast::Expr>;
 
+    /// Applies `change` of `ALTER TABLE` to the definition that this catalog keeps for
+    /// `table` in the place of the engine's table
+    /// ([`crate::schema::BTreeTable::stored_definition`]). Nothing changes when the
+    /// catalog keeps none. `dialect` is the dialect of the database. It must not run SQL.
+    ///
+    /// The other parts of `table` have the change already: the table has its new name,
+    /// its new column or its new constraint. There is one exception. For
+    /// `ALTER COLUMN ... SET` or `DROP` of a `DEFAULT` or of `NOT NULL`, the caller reads
+    /// the changed column from the new definition
+    /// ([`Catalog::own_definition_as_loaded`]), so `table` still has the old column.
+    fn change_table_definition(
+        &self,
+        dialect: &dyn Dialect,
+        table: &mut BTreeTable,
+        change: &TableChange<'_>,
+    ) -> Result<()>;
+
+    /// `table` as a load reads the definition that this catalog keeps for it in the
+    /// place of the engine's table. None when the catalog keeps none: the engine's table
+    /// is then the definition. It must not run SQL.
+    fn own_definition_as_loaded(
+        &self,
+        dialect: &dyn Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+    ) -> Result<Option<BTreeTable>>;
+
+    /// `table` as a load reads what this catalog stores for it, when the catalog stores
+    /// the table under the name `stored_name`. A load can read fewer constraints than
+    /// `table` has: for example, it keeps only the first of two UNIQUE constraints with
+    /// the same columns. It must not run SQL.
+    fn table_as_loaded(
+        &self,
+        dialect: &dyn Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+        stored_name: &str,
+    ) -> Result<BTreeTable>;
+
     /// The tables that hold the rows of this catalog that a schema needs before its other
     /// tables are built, such as PostgreSQL's `pg_type` and `pg_enum` rows for
     /// `CREATE TYPE`. Empty for SQLite. A schema load builds these tables and gives their
@@ -167,9 +216,9 @@ pub struct StoredSchema<'a> {
     pub state_rows: StateRows<'a>,
     #[keep_visibility("a catalog outside core reads it to build the schema")]
     pub schema_cookie: u32,
-    /// The table-valued functions of the schema.
+    /// The table-valued functions of the schema, each with its namespace.
     #[keep_visibility("a catalog outside core reads it to build the schema")]
-    pub table_valued_functions: &'a [crate::sync::Arc<VirtualTable>],
+    pub table_valued_functions: &'a [(NamespaceId, crate::sync::Arc<VirtualTable>)],
 }
 
 /// Says which expression of a table [`Catalog::stored_analysis`] asks for.
@@ -265,6 +314,16 @@ impl<'a> CmdContext<'a> {
     ) -> Result<()> {
         use crate::translate::expr::{bind_column_default, DefaultBind};
         bind_column_default(&mut default, DefaultBind::Definition, column, self.resolver)
+    }
+
+    /// Binds and types the body of a new SQL function with the declared types, as PostgreSQL
+    /// does with check_function_bodies on, and returns the first error.
+    pub fn check_sql_function_body(
+        &self,
+        body: &ast::Expr,
+        types: &ast::FunctionTypes,
+    ) -> Result<()> {
+        crate::translate::check_sql_function_body(body, types, self.resolver, self.connection)
     }
 
     /// Binds and types an expression that the statement will store, and keeps each SQL
@@ -424,9 +483,15 @@ pub enum CatalogCmd<'a> {
     CreateVirtualTable(CreateVirtualTable<'a>),
     CreateSchema(CreateSchema<'a>),
     DropSchema(DropSchema<'a>),
-    CreateFunction(CreateFunction<'a>),
-    DropFunction(DropFunction<'a>),
-    DialectCatalog(DialectCatalog<'a>),
+}
+
+/// What a statement about an object that only the dialect's catalog knows does to the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogEffect {
+    /// The bytecode of the statement writes rows of the catalog.
+    ChangesCatalog,
+    /// The statement has nothing to do, such as `DROP TYPE IF EXISTS` of a missing type.
+    ChangesNothing,
 }
 
 /// A new table. The statement has already emitted the creation of its
@@ -457,35 +522,12 @@ pub enum TableText<'a> {
     FromSelect(&'a str),
 }
 
-/// An object that depends on a relation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Dependent {
-    pub object: DependentObject,
-    /// The namespace and name of the relation that `object` depends on.
-    pub depends_on: (NamespaceId, String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DependentObject {
-    /// A view that reads the relation.
-    View {
-        namespace: NamespaceId,
-        name: String,
-    },
-    /// A foreign key of the table `table` of `namespace`, another table,
-    /// that references the relation. `constraint` is the name of the key as
-    /// the dialect shows it.
-    ForeignKey {
-        namespace: NamespaceId,
-        table: String,
-        constraint: String,
-    },
-}
-
 /// An index of a PRIMARY KEY or UNIQUE constraint, with the register that
 /// holds its root page.
 #[derive(Debug, Clone)]
 pub struct AutomaticIndex {
+    /// The name of the index in the schema of its namespace. Other catalog
+    /// commands, such as [DropTable], name the index in the same way.
     pub name: String,
     pub root_reg: usize,
 }
@@ -596,6 +638,8 @@ pub struct RenameTable<'a> {
     pub written_new_name: &'a str,
     pub is_virtual: bool,
     pub(crate) indexes: &'a [Arc<Index>],
+    /// How the table names the indexes of its constraints.
+    pub(crate) constraint_index_name: ConstraintIndexName,
     pub(crate) stored_old_name: &'a str,
     pub(crate) stored_new_name: &'a str,
     pub temp_triggers: &'a [TempTriggerOfRenamedTable],
@@ -603,9 +647,15 @@ pub struct RenameTable<'a> {
 }
 
 impl<'a> RenameTable<'a> {
-    /// The old and the new name of each automatic index of the table.
+    /// The old and the new name of each automatic index of the table. An
+    /// index with the name of its constraint keeps its name, so a table with
+    /// such indexes has none.
     pub fn renamed_automatic_indexes(&self) -> impl Iterator<Item = (&'a str, String)> + '_ {
-        self.indexes.iter().filter_map(|index| {
+        let follows_table = self.constraint_index_name == ConstraintIndexName::TableAndNumber;
+        self.indexes.iter().filter_map(move |index| {
+            if !follows_table {
+                return None;
+            }
             let new_name = renamed_automatic_index_name(
                 index.name.as_str(),
                 self.stored_old_name,
@@ -760,34 +810,6 @@ pub struct CreateSchema<'a> {
 pub struct DropSchema<'a> {
     pub id: NamespaceId,
     pub name: &'a str,
-}
-
-/// A function that a user defines, which `CREATE [OR REPLACE] FUNCTION`
-/// creates or replaces. The engine does not store functions: a catalog that
-/// stores none refuses the statement.
-#[derive(Debug, Clone, Copy)]
-pub struct CreateFunction<'a> {
-    pub or_replace: bool,
-    pub name: &'a ast::QualifiedName,
-    pub argument_count: usize,
-    /// The text of the statement in the frontend's syntax.
-    pub sql: &'a str,
-}
-
-/// The functions that `DROP FUNCTION` names. A catalog that stores no
-/// functions refuses the statement.
-#[derive(Debug, Clone, Copy)]
-pub struct DropFunction<'a> {
-    pub if_exists: bool,
-    pub functions: &'a [ast::FunctionSignature],
-}
-
-/// A statement about an object that only the dialect's catalog knows, such as
-/// PostgreSQL's `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
-#[derive(Debug, Clone, Copy)]
-pub struct DialectCatalog<'a> {
-    /// The statement text, in the frontend's syntax.
-    pub sql: &'a str,
 }
 
 /// A statement about roles, ownership, privileges or row-level security.

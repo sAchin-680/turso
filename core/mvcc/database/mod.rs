@@ -1260,8 +1260,6 @@ impl<A: RowVersionAllocator> WriteSet<A> {
 /// Transaction
 #[derive(Debug)]
 pub(crate) struct Transaction<A: RowVersionAllocator = TursoAllocator> {
-    /// The state of the transaction.
-    state: AtomicTransactionState,
     /// The transaction ID.
     tx_id: u64,
     /// The transaction begin timestamp.
@@ -1311,7 +1309,8 @@ pub(crate) struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// The portable logical-change setting of the connection when this transaction
     /// began.
     portable_logical_changes: bool,
-    /// The write counter and the abort flag. The cursors of the transaction keep a clone.
+    /// The state, the write counter and the abort flag. The cursors of the transaction keep a
+    /// clone.
     shared: Arc<TxSharedState>,
 }
 
@@ -1319,10 +1318,14 @@ pub(crate) struct Transaction<A: RowVersionAllocator = TursoAllocator> {
 /// keeps it and reads it without a lookup of the transaction.
 #[derive(Debug)]
 pub(crate) struct TxSharedState {
+    /// The state of the transaction. A SELECT can stay open after its transaction ended. It then
+    /// sees the rows from before the writes of the transaction. So a cursor uses its copy of the
+    /// current row only while the transaction is active.
+    pub(super) state: AtomicTransactionState,
     /// Incremented after each write of this transaction to a version chain, and after
     /// each undo of such writes at `ROLLBACK TO`. Cursors compare it to find out whether
-    /// their MvStore head can be stale. Writes of other transactions do not change it,
-    /// because this transaction does not see them.
+    /// their MvStore head or their copy of the current row can be stale. Writes of other
+    /// transactions do not change it, because this transaction does not see them.
     pub(super) writes: AtomicU64,
     /// Flag: a depended-on transaction aborted; this transaction must abort too.
     /// Hekaton Section 2.7: "AbortNow that other transactions can set to tell T to abort."
@@ -1331,8 +1334,9 @@ pub(crate) struct TxSharedState {
 }
 
 impl TxSharedState {
-    pub(crate) fn new() -> Self {
+    fn new(state: TransactionState) -> Self {
         Self {
+            state: state.into(),
             writes: AtomicU64::new(0),
             abort_now: AtomicBool::new(false),
         }
@@ -1348,7 +1352,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
         portable_logical_changes: bool,
     ) -> Transaction<A> {
         Transaction {
-            state: TransactionState::Active.into(),
             tx_id,
             begin_ts,
             read_mark,
@@ -1362,7 +1365,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             commit_dep_counter: AtomicU64::new(0),
             commit_dep_set: Mutex::new(HashSet::default()),
             holds_blocking_checkpoint_read: AtomicBool::new(false),
-            shared: Arc::new(TxSharedState::new()),
+            shared: Arc::new(TxSharedState::new(TransactionState::Active)),
             created_table_ids: Mutex::new(Vec::new()),
             compacted_sequences: Mutex::new(HashSet::default()),
         }
@@ -1373,7 +1376,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
     /// write, because the write set does not check for duplicates.
     fn add_to_write_set(&self, id: RowID, row_versions: RowVersions<A>) {
         turso_assert_eq!(
-            self.state,
+            self.shared.state,
             TransactionState::Active,
             "write set cannot be modified unless transaction is active"
         );
@@ -1624,7 +1627,7 @@ impl<A: RowVersionAllocator> std::fmt::Display for Transaction<A> {
         write!(
             f,
             "{{ state: {}, id: {}, begin_ts: {}, write_set: ",
-            self.state.load(),
+            self.shared.state.load(),
             self.tx_id,
             self.begin_ts,
         )?;
@@ -2289,7 +2292,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         let Some(tx) = mvcc_store.txs.get(&owner_tx) else {
             return Ok(());
         };
-        let end_ts = match tx.value().state.load() {
+        let end_ts = match tx.value().shared.state.load() {
             TransactionState::Preparing(end_ts) | TransactionState::Committed(end_ts) => end_ts,
             other => {
                 return Err(LimboError::InternalError(format!(
@@ -2297,7 +2300,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 )));
             }
         };
-        tx.value().state.store(TransactionState::Committed(end_ts));
+        tx.value()
+            .shared
+            .state
+            .store(TransactionState::Committed(end_ts));
         drop(tx);
         mvcc_store.rewrite_live_versions_for_committed_tx(owner_tx, end_ts);
         if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
@@ -2419,30 +2425,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 )))
             }
         }
-    }
-
-    /// Validates commit-time write-write conflicts for one table row key.
-    ///
-    /// Returns [LimboError::WriteWriteConflict] when another transaction committed or is
-    /// preparing a conflicting version according to first-committer-wins.
-    fn check_rowid_for_conflicts(
-        &self,
-        rowid: &RowID,
-        end_ts: u64,
-        tx: &Transaction<A>,
-        mvcc_store: &Arc<MvStore<Clock, A>>,
-    ) -> Result<()> {
-        let row_versions = mvcc_store.rows.get(rowid);
-        if row_versions.is_none() {
-            return Ok(());
-        }
-
-        let row_versions = row_versions.unwrap();
-        let row_versions = row_versions.value();
-        let row_versions = row_versions.read();
-
-        self.check_version_conflicts(end_ts, tx, mvcc_store, &row_versions)?;
-        Ok(())
     }
 
     /// Validates commit-time write-write conflicts for one index key.
@@ -3379,7 +3361,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         let end_ts = ctx.end_ts;
         if ctx.cursor == 0 {
             turso_assert!(
-                matches!(tx.state.load(), TransactionState::Committed(ts) if ts == end_ts),
+                matches!(tx.shared.state.load(), TransactionState::Committed(ts) if ts == end_ts),
                 "RewriteLiveVersions requires a committed transaction state"
             );
         }
@@ -3431,12 +3413,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 let tx = self
                     .committing_tx(mvcc_store)
                     .ok_or(LimboError::TxTerminated)?;
-                match tx.state.load() {
+                match tx.shared.state.load() {
                     TransactionState::Terminated => {
                         return Err(LimboError::TxTerminated);
                     }
                     _ => {
-                        turso_assert_eq!(tx.state, TransactionState::Active);
+                        turso_assert_eq!(tx.shared.state, TransactionState::Active);
                     }
                 }
 
@@ -3518,7 +3500,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
 
                     let can_commit_tx = !(exclusive_conflict || schema_conflict);
                     if can_commit_tx || read_only {
-                        tx.state.store(TransactionState::Preparing(ts));
+                        tx.shared.state.store(TransactionState::Preparing(ts));
                     }
                 });
                 // We allow reads from happening. Exlusive means there is a single writer.
@@ -3638,7 +3620,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     if tx.shared.abort_now.load(Ordering::Acquire) {
                         return Err(LimboError::CommitDependencyAborted);
                     }
-                    tx.state.store(TransactionState::Committed(end_ts));
+                    tx.shared.state.store(TransactionState::Committed(end_ts));
                     if mvcc_store.is_exclusive_tx(&self.tx_id) {
                         mvcc_store.release_exclusive_tx(&self.tx_id);
                     }
@@ -3659,9 +3641,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     .committing_tx(mvcc_store)
                     .ok_or(LimboError::TxTerminated)?;
 
-                for (id, _chain) in tx.write_set.lock().iter() {
+                for (id, row_versions) in tx.write_set.lock().iter() {
                     if id.row_id.is_int_key() {
-                        self.check_rowid_for_conflicts(id, *end_ts, tx, mvcc_store)?;
+                        // The chain has a version of this transaction, so GC did not unlink
+                        // it, and all writes to the row are in it.
+                        let row_versions = row_versions.read();
+                        self.check_version_conflicts(*end_ts, tx, mvcc_store, &row_versions)?;
                     } else {
                         self.check_index_for_conflicts(id, *end_ts, tx, mvcc_store)?;
                     }
@@ -3712,7 +3697,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         tx.commit_dep_set.lock().is_empty(),
                         "MVCC read-only transaction should not have other transactions depending on it"
                     );
-                    tx.state.store(TransactionState::Committed(end_ts));
+                    tx.shared.state.store(TransactionState::Committed(end_ts));
                     if mvcc_store.is_exclusive_tx(&self.tx_id) {
                         mvcc_store.release_exclusive_tx(&self.tx_id);
                         self.commit_coordinator.unlock_pager_commit_lock();
@@ -3988,6 +3973,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     .committing_tx(mvcc_store)
                     .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
                 tx_unlocked
+                    .shared
                     .state
                     .store(TransactionState::Committed(*end_ts));
 
@@ -4411,12 +4397,12 @@ pub enum BootstrapState {
     Start,
     /// Pre-metadata: reconcile an interrupted checkpoint (non-blocking).
     PreCheckpoint {
-        tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+        tvfs: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
         checkpoint_st: CompleteCheckpointState,
     },
     /// Pre-metadata: reparse the schema (non-blocking).
     PreReparse {
-        tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+        tvfs: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
         reparse_st: crate::connection::ReparseSchemaState,
     },
     /// Reading the persistent tx-ts-max from the MVCC metadata table to decide
@@ -4570,22 +4556,22 @@ pub enum RecoverLogicalLogState {
     Start,
     ReadHeader {
         reader: Box<StreamingLogicalLogReader>,
-        preserved_tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+        preserved_tvfs: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
     },
     ReadTxTs {
         reader: Box<StreamingLogicalLogReader>,
-        preserved_tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+        preserved_tvfs: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
         header_present: bool,
         txts_st: ReadPersistentTxTsMaxState,
     },
     ReadCookie {
         reader: Box<StreamingLogicalLogReader>,
-        preserved_tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+        preserved_tvfs: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
         persistent_tx_ts_max: u64,
     },
     QuerySchema {
         reader: Box<StreamingLogicalLogReader>,
-        preserved_tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+        preserved_tvfs: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
         persistent_tx_ts_max: u64,
         cookie: u32,
         stmt: Option<Box<crate::Statement>>,
@@ -4601,7 +4587,7 @@ pub enum RecoverLogicalLogState {
 /// `next_frame` IO yields. See [`MvStore::maybe_recover_logical_log`].
 pub struct RecoverCtx {
     reader: Box<StreamingLogicalLogReader>,
-    preserved_table_valued_functions: Vec<Arc<crate::vtab::VirtualTable>>,
+    preserved_table_valued_functions: Vec<(NamespaceId, Arc<crate::vtab::VirtualTable>)>,
     /// Schema cookie of the database file header, for when `global_header` is unset.
     cookie: u32,
     persistent_tx_ts_max: u64,
@@ -4948,27 +4934,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         !connection.db.is_in_memory_db()
     }
 
-    /// Captures table-valued functions (e.g. generate_series) from the schema before
-    /// reparse_schema() drops them. Built-in TVFs are registered programmatically and
-    /// don't survive schema re-parsing from sqlite_schema; we save and re-inject them.
-    fn capture_table_valued_functions(schema: &Schema) -> Vec<Arc<crate::vtab::VirtualTable>> {
-        schema
-            .tables(NamespaceId::ROOT)
-            .filter_map(|table| match table.as_ref() {
-                Table::Virtual(vtab)
-                    if matches!(vtab.kind, turso_ext::VTabKind::TableValuedFunction) =>
-                {
-                    Some(vtab.clone())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
     fn rehydrate_connection_table_valued_functions(
         &self,
         connection: &Arc<Connection>,
-        table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
+        table_valued_functions: &[(NamespaceId, Arc<crate::vtab::VirtualTable>)],
     ) -> Result<()> {
         connection.with_schema_mut(|schema| {
             schema.add_table_valued_functions(table_valued_functions);
@@ -5106,7 +5075,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .get(&tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
         let tx = tx.value();
-        turso_assert_eq!(tx.state, TransactionState::Active);
+        turso_assert_eq!(tx.shared.state, TransactionState::Active);
         Ok(MvccReadSnapshot {
             tx_id,
             begin_ts: tx.begin_ts,
@@ -5491,7 +5460,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 BootstrapState::Start => {
                     // Capture built-in table-valued functions before the schema
                     // reparse drops them (sync, no IO).
-                    let tvfs = Self::capture_table_valued_functions(&bootstrap_conn.schema.read());
+                    let tvfs = bootstrap_conn.schema.read().table_valued_functions();
                     *st = BootstrapState::PreCheckpoint {
                         tvfs,
                         checkpoint_st: CompleteCheckpointState::default(),
@@ -5818,7 +5787,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .get(&tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
         let tx = tx.value();
-        turso_assert_eq!(tx.state, TransactionState::Active);
+        turso_assert_eq!(tx.shared.state, TransactionState::Active);
 
         let id = row.id.clone();
         let version_id = self.get_version_id();
@@ -5961,7 +5930,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .get(&tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
         let tx = tx.value();
-        turso_assert_eq!(tx.state, TransactionState::Active);
+        turso_assert_eq!(tx.shared.state, TransactionState::Active);
         match maybe_index_id {
             Some(index_id) => {
                 let rows = self.get_or_create_index_rows(index_id)?;
@@ -6185,7 +6154,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .get(&tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
         let tx = tx.value();
-        turso_assert_eq!(tx.state, TransactionState::Active);
+        turso_assert_eq!(tx.shared.state, TransactionState::Active);
         match maybe_index_id {
             Some(index_id) => {
                 let rows = self.get_or_create_index_rows(index_id)?;
@@ -6450,7 +6419,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         LimboError::NoSuchTransactionID(snapshot.tx_id.to_string())
                     })?;
                     let tx = tx.value();
-                    turso_assert_eq!(tx.state, TransactionState::Active);
+                    turso_assert_eq!(tx.shared.state, TransactionState::Active);
                     return Ok(self.newest_version_visible_to(tx, versions, work));
                 }
             }
@@ -7064,7 +7033,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         if let Some(entry) = self.txs.get(&tx_id) {
             let tx = entry.value();
             let held_checkpoint_read = tx.holds_blocking_checkpoint_read.load(Ordering::Acquire);
-            if let TransactionState::Committed(commit_ts) = tx.state.load() {
+            if let TransactionState::Committed(commit_ts) = tx.shared.state.load() {
                 // Read-only transactions cannot leave row versions with stale TxID
                 // references, so they do not need finalized-state caching.
                 if !tx.write_set.lock().is_empty() {
@@ -7091,7 +7060,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // the insert above after this remove would let a conflicting
             // commit through instead of returning WriteWriteConflict.
             turso_assert!(
-                !matches!(tx.state.load(), TransactionState::Committed(_))
+                !matches!(tx.shared.state.load(), TransactionState::Committed(_))
                     || tx.write_set.lock().is_empty()
                     || lookup_finalized_tx_state(&self.finalized_tx_states, tx_id).is_some(),
                 "committed writer must be visible in finalized_tx_states before leaving txs",
@@ -7139,7 +7108,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         };
         turso_assert!(
             matches!(
-                tx.value().state.load(),
+                tx.value().shared.state.load(),
                 TransactionState::Active | TransactionState::Preparing(_)
             ),
             "sequence allocation must be registered while the transaction is active or preparing"
@@ -7221,7 +7190,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     tx_allocations.retain(|tx_id, _| {
                         self.txs.get(tx_id).is_some_and(|tx| {
                             matches!(
-                                tx.value().state.load(),
+                                tx.value().shared.state.load(),
                                 TransactionState::Active | TransactionState::Preparing(_)
                             )
                         })
@@ -7266,7 +7235,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// context (e.g. tests poking internal state) keep using `remove_tx`.
     #[spec(requires: self.txs.get(&tx_id).is_none_or(|entry| {
         let tx = entry.value();
-        matches!(tx.state.load(), TransactionState::Committed(_))
+        matches!(tx.shared.state.load(), TransactionState::Committed(_))
             && tx.commit_dep_counter.load(Ordering::Acquire) == 0
     }))]
     fn finish_committed_tx(&self, tx_id: TxID, conn: &Connection, db_id: usize) {
@@ -7421,7 +7390,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     pub(crate) fn is_tx_rollbackable(&self, tx_id: TxID) -> bool {
         self.txs.get(&tx_id).is_some_and(|tx| {
             matches!(
-                tx.value().state.load(),
+                tx.value().shared.state.load(),
                 TransactionState::Active | TransactionState::Preparing(_)
             )
         })
@@ -7460,7 +7429,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         if let Some(connection) = connection {
             connection.set_mv_tx_for_db(db, None);
         }
-        let dirty_stamp = match tx.state.load() {
+        let dirty_stamp = match tx.shared.state.load() {
             TransactionState::Active => None,
             // Commits record dirty keys only for the passive checkpoint.
             TransactionState::Preparing(end_ts) => {
@@ -7485,7 +7454,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 dep_tx.shared.abort_now.store(true, Ordering::Release);
             }
         }
-        tx.state.store(TransactionState::Aborted);
+        tx.shared.state.store(TransactionState::Aborted);
         drop(dep_set);
         tracing::trace!("abort(tx_id={})", tx_id);
         self.unlock_commit_lock_if_held(tx);
@@ -7544,7 +7513,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
 
         let tx = tx_unlocked.value();
-        tx.state.store(TransactionState::Terminated);
+        tx.shared.state.store(TransactionState::Terminated);
         tracing::trace!("terminate(tx_id={})", tx_id);
         // Safe to remove here: the rollback loop above acquired the write lock on
         // every row version chain in the write set, clearing all TxID references.
@@ -7612,9 +7581,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     fn cleanup_dropped_commit(&self, tx_id: TxID, connection: &Connection, db_id: usize) {
         let tx_state = self.txs.get(&tx_id).map(|tx| {
             let tx = tx.value();
-            match tx.state.load() {
+            match tx.shared.state.load() {
                 TransactionState::Preparing(end_ts) if tx.log_appended.load(Ordering::Acquire) => {
-                    tx.state.store(TransactionState::Committed(end_ts));
+                    tx.shared.state.store(TransactionState::Committed(end_ts));
                     TransactionState::Committed(end_ts)
                 }
                 state => state,
@@ -7706,7 +7675,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             return;
         };
         turso_assert!(
-            matches!(tx_entry.value().state.load(), TransactionState::Committed(ts) if ts == end_ts),
+            matches!(tx_entry.value().shared.state.load(), TransactionState::Committed(ts) if ts == end_ts),
             "rewrite_live_versions_for_committed_tx requires a committed transaction state"
         );
         let write_set = tx_entry.value().write_set.lock();
@@ -7790,7 +7759,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let tx = self.txs.get(&tx_id)?;
         let tx = tx.value();
         Some(TxSnapshot {
-            state: tx.state.load(),
+            state: tx.shared.state.load(),
             begin_ts: tx.begin_ts,
             commit_dep_count: tx.commit_dep_counter.load(Ordering::Acquire),
             abort_now: tx.shared.abort_now.load(Ordering::Acquire),
@@ -8045,7 +8014,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             return false;
         };
         let tx = entry.value();
-        matches!(tx.state.load(), TransactionState::Preparing(_))
+        matches!(tx.shared.state.load(), TransactionState::Preparing(_))
             && tx.header_dirty.load(Ordering::Acquire)
             && tx.header.read().schema_cookie.get() != global_schema_cookie
     }
@@ -8057,7 +8026,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let begin_ts = self.txs.get(&tx_id).map(|tx| tx.value().begin_ts);
         self.txs.iter().any(|entry| {
             *entry.key() != tx_id
-                && match entry.value().state.load() {
+                && match entry.value().shared.state.load() {
                     TransactionState::Preparing(_) => true,
                     TransactionState::Committed(end_ts) => {
                         begin_ts.is_some_and(|begin_ts| end_ts > begin_ts)
@@ -8200,7 +8169,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let inflight_floor = self
                 .txs
                 .iter()
-                .filter_map(|entry| match entry.value().state.load() {
+                .filter_map(|entry| match entry.value().shared.state.load() {
                     TransactionState::Preparing(ts) => Some(ts),
                     _ => None,
                 })
@@ -8328,7 +8297,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .iter()
             .filter_map(|entry| {
                 let tx = entry.value();
-                match tx.state.load() {
+                match tx.shared.state.load() {
                     TransactionState::Active | TransactionState::Preparing(_) => Some(tx.begin_ts),
                     _ => None,
                 }
@@ -8494,6 +8463,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .get(&tx_id)
                 .expect("the transaction is active")
                 .value()
+                .shared
                 .state
                 .store(TransactionState::Preparing(ts));
         });
@@ -9205,7 +9175,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         crate::thread::yield_now();
     }
 
-    /// The write counter and the abort flag of transaction `tx_id`. See [`TxSharedState`].
+    /// The state, the write counter and the abort flag of transaction `tx_id`. See
+    /// [`TxSharedState`].
     pub(super) fn tx_shared_state(&self, tx_id: TxID) -> Result<Arc<TxSharedState>> {
         self.txs
             .get(&tx_id)
@@ -9794,8 +9765,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     let file = self.get_logical_log_file();
                     let enc_ctx = self.storage.encryption_ctx();
                     let reader = Box::new(StreamingLogicalLogReader::new(file, enc_ctx));
-                    let preserved_tvfs =
-                        Self::capture_table_valued_functions(&connection.schema.read());
+                    let preserved_tvfs = connection.schema.read().table_valued_functions();
                     *st = RecoverLogicalLogState::ReadHeader {
                         reader,
                         preserved_tvfs,
@@ -10446,7 +10416,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         schema_rows: impl IntoIterator<Item = (i64, &'r [u8])>,
         state_rows: StateRows<'_>,
         schema_cookie: u32,
-        preserved_table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
+        preserved_table_valued_functions: &[(NamespaceId, Arc<crate::vtab::VirtualTable>)],
     ) -> Result<Arc<Schema>> {
         let mut schema_rows: Vec<(i64, &[u8])> = schema_rows.into_iter().collect();
         schema_rows.sort_unstable_by_key(|(rowid, _)| *rowid);
@@ -10579,7 +10549,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     fn has_open_transaction(&self) -> bool {
         self.txs.iter().any(|entry| {
             matches!(
-                entry.value().state.load(),
+                entry.value().shared.state.load(),
                 TransactionState::Active | TransactionState::Preparing(_)
             )
         })
@@ -10724,7 +10694,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .iter()
             .filter_map(|entry| {
                 let tx = entry.value();
-                match tx.state.load() {
+                match tx.shared.state.load() {
                     TransactionState::Active | TransactionState::Preparing(_) => Some(tx.read_mark),
                     _ => None,
                 }
@@ -11249,7 +11219,7 @@ fn register_commit_dependency<A: ConcurrentAllocator>(
     // Hold lock while checking state to serialize with the drain in
     // commit/abort postprocessing.
     let mut dep_set = depended_on.commit_dep_set.lock();
-    match depended_on.state.load() {
+    match depended_on.shared.state.load() {
         TransactionState::Preparing(_) => {
             // Increment counter BEFORE inserting into dep_set and BEFORE dropping
             // the lock. This prevents underflow: if we inserted first and
@@ -11293,7 +11263,7 @@ fn lookup_tx_state<A: ConcurrentAllocator>(
     tx_id: TxID,
 ) -> Option<TransactionState> {
     txs.get(&tx_id)
-        .map(|entry| entry.value().state.load())
+        .map(|entry| entry.value().shared.state.load())
         .or_else(|| finalized_tx_states.get(&tx_id).map(|entry| *entry.value()))
 }
 
@@ -11332,7 +11302,7 @@ fn is_begin_visible<A: ConcurrentAllocator>(
             let visible = match txs.get(&rv_begin) {
                 Some(tb_entry) => {
                     let tb = tb_entry.value();
-                    let visible = match tb.state.load() {
+                    let visible = match tb.shared.state.load() {
                         TransactionState::Active => tx.tx_id == tb.tx_id && rv.end().is_none(),
                         TransactionState::Preparing(end_ts) => {
                             // Hekaton Table 1 / Section 2.5: speculative read of TB.
@@ -11417,7 +11387,7 @@ fn is_end_visible<A: ConcurrentAllocator>(
             let visible = match txs.get(&rv_end) {
                 Some(other_tx_entry) => {
                     let other_tx = other_tx_entry.value();
-                    let visible = match other_tx.state.load() {
+                    let visible = match other_tx.shared.state.load() {
                         // V's sharp mind discovered an issue with the hekaton paper which basically states that a
                         // transaction can see a row version if the end is a TXId only if it isn't the same transaction.
                         // Source: https://avi.im/blag/2023/hekaton-paper-typo/
