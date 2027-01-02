@@ -4,19 +4,24 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 
-use super::plan::{Plan, ResultSetColumn, SelectPlan, TableReferences};
+use super::plan::{
+    JoinType, JoinedTable, Plan, ResolvedColumn, ResultSetColumn, SelectPlan, TableReferences,
+};
 use crate::ast::{self, Expr, TableInternalId};
 use crate::dialect::{
     AssignKind, AssignTarget, CallResolution, ExprClauseKind, ResultListUse, StatementClock,
-    StatementTyper, UnifyKind, WrittenCall,
+    StatementTyper, UnifyKind, UsingJoinKind, WrittenCall,
 };
 use crate::schema::{BTreeTable, Column};
 use crate::translate::expr::{walk_expr, WalkControl};
 use crate::Result;
+use smallvec::SmallVec;
 
-/// The statement's typer, or None for SQLite. With None, each method does nothing.
+/// The statement's typer, or None for SQLite. With None, a method does nothing or gives SQLite's
+/// result, and a method that only a typed dialect needs panics.
 /// Clones share one typer, so a forked [crate::translate::emitter::Resolver] uses it too.
 #[derive(Debug, Clone)]
 pub(crate) struct TyperHandle(Option<Rc<StatementTypingState>>);
@@ -25,7 +30,15 @@ impl TyperHandle {
     /// Creates the statement's typer, or None when the dialect of `catalog` has no typer.
     /// The typer has no clock outside [Self::with_clock].
     pub(crate) fn start(catalog: &crate::translate::catalog::CatalogContext<'_>) -> Self {
-        Self(catalog.typer_if_any().map(|typer| {
+        let typer = catalog.typer_if_any();
+        // The typer makes the value of a merged column, and a typed statement cannot read SQLite's
+        // Expr::MergedColumn. So the two must agree.
+        assert_eq!(
+            typer.is_some(),
+            catalog.dialect.facts().names.using_makes_new_column,
+            "a dialect has a typer exactly when USING makes a new column in it"
+        );
+        Self(typer.map(|typer| {
             let clock = StatementClock::none();
             let typer = typer.statement_typer(catalog.search_order(), catalog.usage_role(), &clock);
             Rc::new(StatementTypingState::new(typer, clock))
@@ -82,6 +95,13 @@ impl TyperHandle {
         }
     }
 
+    /// Calls `check` in a typed statement.
+    pub(super) fn when_typed(&self, check: impl FnOnce()) {
+        if self.0.is_some() {
+            check();
+        }
+    }
+
     /// Calls [StatementTypingState::keep_written_calls].
     pub(super) fn keep_written_calls(&self) {
         if let Some(typing) = &self.0 {
@@ -94,6 +114,18 @@ impl TyperHandle {
         match &self.0 {
             Some(typing) => typing.written_calls(),
             None => Vec::new(),
+        }
+    }
+
+    /// Calls [StatementTypingState::type_node]. Does nothing without a typer.
+    pub(super) fn type_node(
+        &self,
+        node: &mut Expr,
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.type_node(node, tables),
+            None => Ok(()),
         }
     }
 
@@ -298,21 +330,12 @@ impl TyperHandle {
         Ok(())
     }
 
-    /// Fails with 0A000 for a column that JOIN USING merges from two or more tables.
-    /// Example: `id` in `SELECT id FROM a FULL JOIN b USING (id)`.
-    pub(super) fn reject_join_using_merged_columns(
-        &self,
-        columns: &[ast::ResultColumn],
-    ) -> Result<()> {
-        let merges_tables = |column: &ast::ResultColumn| matches!(column, ast::ResultColumn::Expr(expr, _) if matches!(**expr, Expr::MergedColumn(_)));
-        if self.0.is_some() && columns.iter().any(merges_tables) {
-            // FIXME(pg-typer-hooks): see typed_using_equality. The merged
-            // column of a FULL or RIGHT JOIN needs a typed COALESCE.
-            return Err(crate::dialect::typer::typer_gap_error(
-                "a column that JOIN USING merges from several tables",
-            ));
-        }
-        Ok(())
+    /// The name of a result column whose column reference a rewrite replaced, such as a
+    /// trigger's `NEW.x`: `written`, the name of the reference as written, because a typed
+    /// statement names each result column. None without a typer: SQLite gives the column no
+    /// name, so that a compound ORDER BY does not match it by name.
+    pub(super) fn replaced_column_name(&self, written: &str) -> Option<CompactString> {
+        self.0.as_ref().map(|_| CompactString::from(written))
     }
 
     /// Asserts that a result column of a typed statement has a name. Otherwise it gets an
@@ -338,9 +361,14 @@ impl TyperHandle {
     }
 
     /// Calls [StatementTypingState::set_subquery_columns].
-    pub(super) fn set_subquery_columns(&self, subquery_id: TableInternalId, plan: &Plan) {
+    pub(super) fn set_subquery_columns(
+        &self,
+        subquery_id: TableInternalId,
+        plan: &Plan,
+        calls_volatile_function: bool,
+    ) {
         if let Some(typing) = &self.0 {
-            typing.set_subquery_columns(subquery_id, plan);
+            typing.set_subquery_columns(subquery_id, plan, calls_volatile_function);
         }
     }
 
@@ -355,22 +383,167 @@ impl TyperHandle {
         }
     }
 
-    /// Replaces the `left = right` of a JOIN USING with the dialect's comparison.
-    /// Example: `a JOIN b USING (id)` with an int4 `a.id` and an int8 `b.id` calls `int48eq`.
-    pub(super) fn type_using_equality(
+    /// Types the column `name` of a JOIN USING, and returns the condition of the join for it:
+    /// `left = right` for SQLite, or the dialect's comparison. A typed dialect also stores the
+    /// typed value of the merged column, for [Self::merged_using_value].
+    /// Example: `a JOIN b USING (id)` with an int4 `a.id` and an int8 `b.id` calls `int48eq`, and
+    /// `id` is `b.id`.
+    /// - `left`: the column of the left side, by SQLite's rules. A typed dialect does not use it
+    ///   when an earlier join merged the column.
+    /// - `left_tables`: the tables on the left of the join, since the last comma.
+    /// - `tables`: its last joined table is the right table of the join.
+    pub(super) fn type_using_column(
         &self,
-        equality: &mut Expr,
+        left: Expr,
+        right: Expr,
+        join_type: JoinType,
+        name: &str,
+        left_tables: &[JoinedTable],
         tables: &TableReferences,
-    ) -> Result<()> {
+    ) -> Result<Expr> {
         let Some(typing) = &self.0 else {
-            return Ok(());
+            return Ok(Expr::Binary(
+                Box::new(left),
+                ast::Operator::Equals,
+                Box::new(right),
+            ));
         };
-        let written = std::mem::replace(equality, Expr::Literal(ast::Literal::Null));
-        let Expr::Binary(left, ast::Operator::Equals, right) = written else {
-            unreachable!("the comparison of a JOIN USING is written as an equality");
+        let right_table = tables.joined_tables().last().expect("the join has a table");
+        // The left side of the comparison is the typed value of a column that an earlier join
+        // merged.
+        // Example: `a RIGHT JOIN b USING (i) JOIN c USING (i)` compares `b.i = c.i`.
+        let left = match self.merged_using_value(
+            left_tables.iter().map(|table| table.internal_id),
+            tables.ident_rules(),
+            name,
+        ) {
+            Some((_, merged)) => merged.expr,
+            None => {
+                assert!(
+                    matches!(left, Expr::Column { .. }),
+                    "a USING column that no join merged has one table column"
+                );
+                left
+            }
         };
-        *equality = crate::translate::expand::typed_using_equality(*left, *right, tables, typing)?;
-        Ok(())
+        let equality =
+            crate::translate::expand::typed_using_equality(&left, &right, tables, typing)?;
+        let value = typing.typer.borrow_mut().merge_using_columns(
+            &left,
+            &right,
+            match join_type {
+                JoinType::Inner => UsingJoinKind::Inner,
+                JoinType::LeftOuter => UsingJoinKind::Left,
+                JoinType::RightOuter => UsingJoinKind::Right,
+                JoinType::FullOuter => UsingJoinKind::Full,
+                JoinType::Semi | JoinType::Anti => {
+                    unreachable!(
+                        "only EXISTS makes a semi-join or an anti-join, and it has no USING"
+                    )
+                }
+            },
+            &typing.bound_names(Some(tables)),
+        )?;
+        let mut source_columns = SmallVec::new();
+        walk_expr(&value, &mut |read: &Expr| {
+            if let Expr::Column { table, column, .. } = read {
+                source_columns.push((*table, *column));
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        typing
+            .merged_using_columns
+            .borrow_mut()
+            .push(MergedUsingColumn {
+                right_table: right_table.internal_id,
+                first_left_table: left_tables[0].internal_id,
+                name: ast::Name::exact_str(name),
+                value: ResolvedColumn {
+                    expr: value,
+                    source_columns,
+                },
+            });
+        Ok(equality)
+    }
+
+    /// The value of the column `name` that the last join that merges it gives, in a dialect where
+    /// USING makes a new column, such as PostgreSQL. None in SQLite, and when no join merges it.
+    /// Example: `i` in `SELECT i FROM a FULL JOIN b USING (i)` is `COALESCE(a.i, b.i)`.
+    /// Also gives the first table of the left side of that join. The tables before it are outside
+    /// the join, so their columns of this name are not merged.
+    /// - `tables`: the tables that the name can read, from left to right.
+    pub(super) fn merged_using_value(
+        &self,
+        tables: impl DoubleEndedIterator<Item = TableInternalId>,
+        rules: &dyn crate::schema::ident::IdentRules,
+        name: &str,
+    ) -> Option<(TableInternalId, ResolvedColumn)> {
+        let merged = self.0.as_ref()?.merged_using_columns.borrow();
+        tables.rev().find_map(|table| {
+            merged
+                .iter()
+                .find(|column| column.right_table == table && column.has_name(rules, name))
+                .map(|column| (column.first_left_table, column.value.clone()))
+        })
+    }
+
+    /// The columns that USING merges in the joins whose left side starts with `table`, in the order
+    /// of PostgreSQL's `*`. Call it only in a dialect where USING makes a new column
+    /// ([crate::dialect::NameFacts::using_makes_new_column]).
+    ///
+    /// They stand before the columns of `table`. A join gives its merged columns before all
+    /// columns of its left side, so those of the last join come first.
+    /// Example: with `a (x, i, j)`, `*` of `a JOIN b USING (i) JOIN c USING (j)` starts with
+    /// `j, i, x`. SQLite leaves the merged columns at their place in `a`, so it gives `x, i, j`.
+    pub(super) fn merged_using_columns_before(
+        &self,
+        table: &JoinedTable,
+    ) -> Vec<(ast::Name, ResolvedColumn)> {
+        let merged = self.typer().merged_using_columns.borrow();
+        let starting_here: Vec<&MergedUsingColumn> = merged
+            .iter()
+            .filter(|column| column.first_left_table == table.internal_id)
+            .collect();
+        let mut columns: Vec<(ast::Name, ResolvedColumn)> = Vec::new();
+        for join in starting_here
+            .chunk_by(|column, next| column.right_table == next.right_table)
+            .rev()
+        {
+            for column in join {
+                // A later join can merge the column again: `a JOIN b USING (i) JOIN c USING (i)`.
+                let is_merged_again = columns
+                    .iter()
+                    .any(|(name, _)| column.has_name(table.table.ident_rules(), name.as_str()));
+                if !is_merged_again {
+                    columns.push((column.name.clone(), column.value.clone()));
+                }
+            }
+        }
+        columns
+    }
+
+    /// Whether USING merges the column `name` of `tables[table_index]`. `*` gives the merged
+    /// column and not this one. Call it only in a dialect where USING makes a new column
+    /// ([crate::dialect::NameFacts::using_makes_new_column]).
+    /// Example: in PostgreSQL, `a, b JOIN c USING (i)` merges `b.i` and `c.i`, but not `a.i`,
+    /// because a comma starts a new join. SQLite merges `a.i` and `c.i` there.
+    pub(super) fn using_merges_table_column(
+        &self,
+        tables: &[JoinedTable],
+        table_index: usize,
+        name: &str,
+    ) -> bool {
+        let rules = tables[table_index].table.ident_rules();
+        let position =
+            |id: TableInternalId| tables.iter().position(|table| table.internal_id == id);
+        let merged = self.typer().merged_using_columns.borrow();
+        // The join that merges the column joins the tables from its first left table to its
+        // right table.
+        merged.iter().any(|column| {
+            column.has_name(rules, name)
+                && position(column.first_left_table).is_some_and(|first| first <= table_index)
+                && position(column.right_table).is_some_and(|last| table_index <= last)
+        })
     }
 
     /// Returns the DEFAULT of the column's type, else NULL, cast to the column's type, for a
@@ -395,6 +568,18 @@ impl TyperHandle {
             bind_column_default(&mut default, DefaultBind::Stored, column, resolver)
         })?;
         Ok(Some(default))
+    }
+
+    /// Calls [crate::translate::select::assign_query_value].
+    pub(super) fn assign_query_value(
+        &self,
+        plan: &mut Plan,
+        target: &AssignTarget<'_>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => crate::translate::select::assign_query_value(plan, target, typing),
+            None => Ok(()),
+        }
     }
 
     /// Calls [crate::translate::select::assign_insert_source].
@@ -498,6 +683,8 @@ pub(crate) struct StatementTypingState {
     /// count. None unless the statement stores its expression text
     /// ([crate::translate::stored_names::statement_with_call_schemas]).
     written_calls: RefCell<Option<Vec<WrittenCall>>>,
+    /// The value of each column that a JOIN USING makes, in the order of the joins.
+    merged_using_columns: RefCell<Vec<MergedUsingColumn>>,
     /// See [TyperHandle::volatile_calls].
     volatile_calls: Cell<usize>,
     /// The columns of each table whose row the statement names. The typed expression of `(t).a` is
@@ -505,6 +692,26 @@ pub(crate) struct StatementTypingState {
     whole_rows: RefCell<HashMap<TableInternalId, Vec<usize>>>,
     /// The clock that the typer reads ([TyperHandle::with_clock] sets its connection).
     clock: StatementClock,
+}
+
+/// A column that JOIN USING makes in a dialect where it is a new column
+/// ([crate::dialect::NameFacts::using_makes_new_column]). SQLite has none.
+struct MergedUsingColumn {
+    /// The right table of the join.
+    right_table: TableInternalId,
+    /// The first table of the left side of the join. In PostgreSQL a comma in FROM starts a new
+    /// left side.
+    first_left_table: TableInternalId,
+    /// The name in the USING list.
+    name: ast::Name,
+    /// The value that the name gives. Example: `COALESCE(a.i, b.i)` for a FULL JOIN.
+    value: ResolvedColumn,
+}
+
+impl MergedUsingColumn {
+    fn has_name(&self, rules: &dyn crate::schema::ident::IdentRules, name: &str) -> bool {
+        crate::schema::ident::same(rules, self.name.as_str(), name)
+    }
 }
 
 impl std::fmt::Debug for StatementTypingState {
@@ -521,6 +728,7 @@ impl StatementTypingState {
             subquery_columns: RefCell::default(),
             aggregates: RefCell::default(),
             written_calls: RefCell::default(),
+            merged_using_columns: RefCell::default(),
             volatile_calls: Cell::default(),
             whole_rows: RefCell::default(),
             clock,
@@ -608,6 +816,36 @@ impl StatementTypingState {
             .resolve_call(call, &self.bound_names(tables))
     }
 
+    /// Calls [StatementTyper::check_window_frame].
+    pub(super) fn check_window_frame(
+        &self,
+        frame: &ast::FrameClause,
+        order_by: &[&Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer
+            .borrow_mut()
+            .check_window_frame(frame, order_by, &self.bound_names(tables))
+    }
+
+    /// Calls [StatementTyper::window_frame_offset] and makes sure that the offset got a type.
+    pub(super) fn window_frame_offset(
+        &self,
+        offset: &mut Expr,
+        mode: ast::FrameMode,
+        order_by: &[&Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer.borrow_mut().window_frame_offset(
+            offset,
+            mode,
+            order_by,
+            &self.bound_names(tables),
+        )?;
+        assert_typed(offset);
+        Ok(())
+    }
+
     /// Calls [StatementTyper::finish_expr], then asserts that only typed nodes are left.
     pub(super) fn finish_expr(
         &self,
@@ -623,7 +861,7 @@ impl StatementTypingState {
     }
 
     /// Calls [StatementTyper::coerce_to_column], then [Self::finish_expr] as [ExprClauseKind::Stored].
-    fn coerce_to_column(
+    pub(super) fn coerce_to_column(
         &self,
         expr: &mut Expr,
         target: &AssignTarget<'_>,
@@ -821,24 +1059,16 @@ impl StatementTypingState {
         }
     }
 
-    /// Calls [StatementTyper::function_columns].
+    /// Calls [StatementTyper::function_columns] for the functions of a FROM item.
     pub(super) fn function_columns(
         &self,
-        call: &Expr,
-        name: &str,
-        alias: Option<&str>,
-        columns: Option<&ast::TableCallColumns>,
+        rows_from: &ast::RowsFrom,
         clause: ExprClauseKind,
         tables: Option<&TableReferences>,
-    ) -> Result<(String, Vec<(String, ast::ValueType)>)> {
-        self.typer.borrow().function_columns(
-            call,
-            name,
-            alias,
-            columns,
-            clause,
-            &self.bound_names(tables),
-        )
+    ) -> Result<(String, Vec<crate::dialect::CallColumns>)> {
+        self.typer
+            .borrow()
+            .function_columns(rows_from, clause, &self.bound_names(tables))
     }
 
     /// Calls [Self::value_type] for a schema expression of `self_table`, whose own columns are bound
@@ -876,18 +1106,28 @@ impl StatementTypingState {
             .check_recursive_column(name, index, declared, overall)
     }
 
-    /// Stores the result column types of a subquery expression, such as `(SELECT max(y) FROM t)`,
+    /// Stores the [SubqueryColumns] of a subquery expression, such as `(SELECT max(y) FROM t)`,
     /// for the typer to read when it types the node that holds the subquery.
-    fn set_subquery_columns(&self, subquery_id: TableInternalId, plan: &Plan) {
+    fn set_subquery_columns(
+        &self,
+        subquery_id: TableInternalId,
+        plan: &Plan,
+        calls_volatile_function: bool,
+    ) {
         let mut outer_tables = Vec::new();
         crate::translate::expr::for_each_outer_read(plan, &mut |read| {
             outer_tables.push(read.internal_id);
             Ok(())
         })
         .expect("the visitor does not fail");
-        self.subquery_columns
-            .borrow_mut()
-            .insert(subquery_id, (result_value_types(plan), outer_tables));
+        self.subquery_columns.borrow_mut().insert(
+            subquery_id,
+            SubqueryColumns {
+                types: result_value_types(plan),
+                outer_tables,
+                calls_volatile_function,
+            },
+        );
     }
 
     /// Gives `copy_id`, a copy of subquery `subquery_id`, the same column types.
@@ -924,9 +1164,15 @@ struct BoundNames<'a> {
     subquery_columns: &'a RefCell<HashMap<TableInternalId, SubqueryColumns>>,
 }
 
-/// The result column types of a subquery expression, and the tables of the queries around it
-/// that it reads.
-type SubqueryColumns = (Vec<ast::ValueType>, Vec<TableInternalId>);
+/// What the typer reads about a subquery expression.
+#[derive(Clone)]
+struct SubqueryColumns {
+    /// The type of each result column.
+    types: Vec<ast::ValueType>,
+    /// The tables of the queries around the subquery that it reads.
+    outer_tables: Vec<TableInternalId>,
+    calls_volatile_function: bool,
+}
 
 impl ast::ColumnTypes for BoundNames<'_> {
     fn column_type(&self, table: TableInternalId, column: usize) -> ast::ValueType {
@@ -949,7 +1195,7 @@ impl ast::ColumnTypes for BoundNames<'_> {
     }
 
     fn subquery_columns(&self, subquery_id: TableInternalId) -> Vec<ast::ValueType> {
-        self.subquery(subquery_id).0.clone()
+        self.subquery(subquery_id).types.clone()
     }
 
     fn column_level(&self, table: TableInternalId) -> usize {
@@ -966,7 +1212,11 @@ impl ast::ColumnTypes for BoundNames<'_> {
     }
 
     fn subquery_outer_tables(&self, subquery_id: TableInternalId) -> Vec<TableInternalId> {
-        self.subquery(subquery_id).1.clone()
+        self.subquery(subquery_id).outer_tables.clone()
+    }
+
+    fn subquery_calls_volatile_function(&self, subquery_id: TableInternalId) -> bool {
+        self.subquery(subquery_id).calls_volatile_function
     }
 }
 

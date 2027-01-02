@@ -228,6 +228,8 @@ Joins on the specified column that must exist in both tables. The shared column 
 SELECT * FROM orders JOIN customers USING (customer_id);
 ```
 
+With SQLite syntax `SELECT *` gives the shared column in its place in the left table. In the PostgreSQL frontend it gives the shared columns first, as in PostgreSQL. Two statements work with SQLite syntax and fail in the PostgreSQL frontend: `USING (i, i)`, and `USING (i)` when one side of the join has two columns named `i`.
+
 ### Multi-Table Joins
 
 ```sql
@@ -484,6 +486,11 @@ In a trigger, `NEW.x` and `OLD.x` name it `x`. Other expressions get their text 
 name. A view and CREATE TABLE AS name a column reference by the column it reads instead,
 so there `rowid` gets the name of the `INTEGER PRIMARY KEY` column.
 
+When two columns have the same name, the later one gets a number, as in SQLite: `CREATE TABLE
+c AS SELECT 1 AS a, 2 AS a` makes the columns `a` and `a:1`, and `SELECT a FROM (SELECT 1 AS
+a, 2 AS a)` reads the first column. In the PostgreSQL frontend, as in PostgreSQL, the first
+statement fails with SQLSTATE `42701` and the second with `42702` (ambiguous name).
+
 ## Common Table Expressions (CTE)
 
 A WITH clause defines one or more temporary named result sets that exist for the duration of the query.
@@ -703,14 +710,15 @@ The catalog currently returns no rows. Select `tableoid` explicitly; it is
 not included in `SELECT *`. The catalog has the columns of PostgreSQL 18, and
 `pg_attribute` lists them.
 
-`pg_catalog.pg_trigger` has the columns of PostgreSQL 18, such as `tgparentid`
-for parent-trigger lookup during `pg_dump` discovery. It also exposes the hidden system column `tableoid`, which
-must be selected explicitly and is not included in `SELECT *`. This catalog
-currently returns no rows.
+`pg_catalog.pg_trigger` has a row for each trigger of `CREATE TRIGGER`, with
+the columns of PostgreSQL 18, such as `tgparentid` for parent-trigger lookup
+during `pg_dump` discovery. It also exposes the hidden system column
+`tableoid`, which must be selected explicitly and is not included in
+`SELECT *`.
 
-`pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` return NULL for
-missing trigger OIDs and NULL arguments. PostgreSQL triggers are not currently
-supported, so no trigger definitions are available.
+`pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` give the
+`CREATE TRIGGER` statement of a trigger, as PostgreSQL writes it. They return
+NULL for missing trigger OIDs and NULL arguments.
 
 `pg_partition_ancestors(regclass)` works in the `FROM` clause and in a select
 list. It returns no rows, because partitioned tables are not supported.

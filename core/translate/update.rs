@@ -15,7 +15,7 @@ use crate::translate::expr::{
     bind_names_and_subqueries, for_each_outer_read, BindScope, QueryBindContext,
 };
 use crate::translate::expression_index::expression_index_column_usage;
-use crate::translate::plan::{ColumnMask, Operation, SubqueryState};
+use crate::translate::plan::{update_changes_key, ColumnMask, Operation, SubqueryState};
 use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
@@ -628,12 +628,14 @@ fn bind_update_clauses(
         connection,
     )?;
     row_security::filter_rows(&[Command::Select], &mut from_tables, resolver)?;
+    check_update_from_table_names(from_tables.joined_tables(), connection.as_ref())?;
     // SQLite rejects UPDATE FROM when a NATURAL JOIN (or explicit USING) introduces
     // a column name that already appears in another FROM-side table without being
     // deduplicated. This proactive check mirrors what SQLite does even when no
-    // unqualified column reference appears in the query.
-    if !from_tables.joined_tables().is_empty() {
-        check_update_from_column_ambiguity(from_tables.joined_tables(), connection.as_ref())?;
+    // unqualified column reference appears in the query. In PostgreSQL only a
+    // reference to such a column can be ambiguous.
+    if !resolver.facts().names.using_makes_new_column {
+        check_update_from_using_columns(from_tables.joined_tables(), connection.as_ref())?;
     }
 
     // Reject fairly specific cases like UPDATE t SET x=5 FROM t. Only
@@ -1202,12 +1204,11 @@ fn collect_update_set_clauses(
 
             let col_index = match column_lookup.get(ident.as_ref()) {
                 Some(idx) => {
-                    let col = &table.columns()[*idx];
-                    col.ensure_not_generated("UPDATE", col_name.as_str())?;
-                    col.ensure_update_value_allowed(&expr, col_name.as_str())?;
-                    if matches!(expr.as_ref(), Expr::Default) {
-                        expr = column_default_expr(col, resolver)?;
-                    }
+                    let column = &table.columns()[*idx];
+                    let Some(value) = set_value(column, col_name.as_str(), expr, resolver)? else {
+                        continue;
+                    };
+                    expr = value;
                     *idx
                 }
                 None => match rowid_name_column_index(&*resolver.catalog.dialect, table, &ident) {
@@ -1229,6 +1230,42 @@ fn collect_update_set_clauses(
     }
 
     Ok(set_clauses)
+}
+
+/// The value that a SET item writes to `column`: `value`, or the default of the
+/// column for DEFAULT. Refuses a value that the column cannot take.
+/// None when the item sets a generated column to DEFAULT: the statement
+/// computes that column, so the item writes nothing.
+/// - `written_name`: the column name as the SET item writes it.
+pub(super) fn set_value(
+    column: &Column,
+    written_name: &str,
+    value: Box<Expr>,
+    resolver: &Resolver,
+) -> crate::Result<Option<Box<Expr>>> {
+    let is_default = matches!(value.as_ref(), Expr::Default);
+    if column.is_generated() {
+        // PostgreSQL's rewriteTargetListIU also removes the item.
+        if is_default
+            && resolver
+                .facts()
+                .writes
+                .update_sets_generated_columns_to_default
+        {
+            return Ok(None);
+        }
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(Refusal::UpdateOfGeneratedColumn {
+                column: written_name,
+            }));
+    }
+    column.ensure_update_value_allowed(&value, written_name)?;
+    if is_default {
+        return column_default_expr(column, resolver).map(Some);
+    }
+    Ok(Some(value))
 }
 
 pub(super) fn rowid_name_column_index(
@@ -1301,10 +1338,12 @@ fn collect_indexes_to_update(
         .first()
         .expect("UPDATE must have a target table reference");
     let target_table_internal_id = target_table_ref.internal_id;
-    let rowid_alias_used = set_clauses.iter().any(|set| {
-        set.column_index == ROWID_SENTINEL || columns[set.column_index].is_rowid_alias()
-    });
-    let updated_cols: Option<ColumnMask> = (!rowid_alias_used)
+    let changes_key = update_changes_key(
+        columns,
+        set_clauses.iter().map(|set| set.column_index),
+        columns_modified_by_triggers,
+    );
+    let updated_cols: Option<ColumnMask> = (!changes_key)
         .then(|| -> crate::Result<ColumnMask> {
             let mut updated: ColumnMask = set_clauses
                 .iter()
@@ -1323,7 +1362,7 @@ fn collect_indexes_to_update(
     let mut columns_to_mark_used = Vec::new();
 
     for idx in indexes {
-        let mut must_update = rowid_alias_used;
+        let mut must_update = changes_key;
         let mut expression_cols_used = ColumnUsedMask::default();
 
         for (pos, col) in idx.columns.iter().enumerate() {
@@ -1380,22 +1419,15 @@ fn collect_indexes_to_update(
     Ok(indexes_to_update)
 }
 
-/// Proactive column-ambiguity check for UPDATE FROM.
+/// Rejects an UPDATE FROM with the same table identifier more than once in the
+/// FROM clause (duplicate unaliased tables or duplicate aliases, e.g. FROM t2, t2).
 ///
-/// SQLite rejects UPDATE FROM when:
-/// 1. The same table identifier appears more than once in the FROM clause
-///    (duplicate unaliased tables or duplicate aliases).
-/// 2. A NATURAL JOIN or USING deduplicates a column, but another table in
-///    the FROM graph also exposes that column without deduplication.
-///
-/// In a regular SELECT these are only caught when an unqualified reference
-/// is resolved, but UPDATE FROM checks eagerly regardless of whether the
-/// column is actually referenced.
-fn check_update_from_column_ambiguity(
+/// In a regular SELECT this is only caught when a column reference is resolved,
+/// but UPDATE FROM checks eagerly.
+fn check_update_from_table_names(
     joined_tables: &[JoinedTable],
     connection: &Connection,
 ) -> crate::Result<()> {
-    // Check 1: reject duplicate table identifiers (e.g. FROM t2, t2).
     for (i, table) in joined_tables.iter().enumerate() {
         if joined_tables[..i]
             .iter()
@@ -1411,10 +1443,18 @@ fn check_update_from_column_ambiguity(
             );
         }
     }
+    Ok(())
+}
 
-    // Check 2: for each USING/NATURAL-deduplicated column, verify that no
-    // other table in the FROM graph (preceding or following) exposes the
-    // same column without its own deduplication.
+/// Rejects an UPDATE FROM where USING or NATURAL JOIN merges a column, and at least two
+/// other tables in the FROM clause have the column without a USING of their own.
+/// Example: `FROM a JOIN b USING (id) JOIN c ON c.z = a.u`, where `a` and `c` both have `id`.
+///
+/// In a SELECT only a reference to `id` fails. SQLite's UPDATE FROM fails also without one.
+fn check_update_from_using_columns(
+    joined_tables: &[JoinedTable],
+    connection: &Connection,
+) -> crate::Result<()> {
     for (i, table) in joined_tables.iter().enumerate() {
         let using = match &table.join_info {
             Some(info) if !info.using.is_empty() => &info.using,

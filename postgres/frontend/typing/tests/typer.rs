@@ -5,9 +5,11 @@
 //! `Unresolved` node yet.
 
 use super::common;
+use crate::error::PgError;
 
 use common::*;
 use turso_ast::typed::{BooleanTest, SqlValueFunction, UnifyKind};
+use turso_core::dialect::UsingJoinKind;
 use turso_pg_parser::errcodes;
 
 #[test]
@@ -1914,50 +1916,59 @@ fn set_operations_and_values() {
 #[test]
 fn join_using_columns() {
     let t = T::new("join_using_columns");
-    t.query(
+    t.join_using(
         "SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT i8 AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
-        vec![col("i4"), col("i8")],
+        UsingJoinKind::Inner,
+        col("i4"),
+        col("i8"),
     );
-    t.query(
+    t.join_using(
         "SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT i4 AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
-        vec![col("i4"), col("i4")],
+        UsingJoinKind::Inner,
+        col("i4"),
+        col("i4"),
     );
-    t.query(
+    t.join_using(
         "SELECT x FROM (SELECT vc AS x FROM t) a JOIN (SELECT t AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
-        vec![col("vc"), col("t")],
+        UsingJoinKind::Inner,
+        col("vc"),
+        col("t"),
     );
-    t.query(
+    t.join_using(
         "SELECT x FROM (SELECT vc AS x FROM t) a JOIN (SELECT vcu AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
-        vec![col("vc"), col("vcu")],
+        UsingJoinKind::Inner,
+        col("vc"),
+        col("vcu"),
     );
-    t.query(
+    t.join_using(
         "SELECT x FROM (SELECT vc AS x FROM t) a JOIN (SELECT vc AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
-        vec![col("vc"), col("vc")],
+        UsingJoinKind::Inner,
+        col("vc"),
+        col("vc"),
     );
-    t.query(
+    t.join_using(
         "SELECT x FROM (SELECT n2 AS x FROM t) a JOIN (SELECT n AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
-        vec![col("n2"), col("n")],
+        UsingJoinKind::Inner,
+        col("n2"),
+        col("n"),
     );
-    t.query(
+    t.join_using(
         "SELECT x FROM (SELECT d AS x FROM t) a JOIN (SELECT tz AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
-        vec![col("d"), col("tz")],
+        UsingJoinKind::Inner,
+        col("d"),
+        col("tz"),
     );
-    t.query(
+    t.join_using(
         "SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT t AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
-        vec![col("i4"), col("t")],
+        UsingJoinKind::Inner,
+        col("i4"),
+        col("t"),
     );
-    t.query(
+    t.join_using(
         "SELECT x FROM (SELECT i4 AS x FROM t) a JOIN (SELECT b AS x FROM t) b USING (x)",
-        &[UnifyKind::JoinUsing],
-        vec![col("i4"), col("b")],
+        UsingJoinKind::Inner,
+        col("i4"),
+        col("b"),
     );
     t.done();
 }
@@ -2109,7 +2120,7 @@ fn refusals() {
         let error = t
             .typer_only(expr)
             .expect_err("the typer refuses the expression");
-        let error = dialect_error(&error);
+        let error = PgError::expect(&error);
         assert_eq!(
             error.code,
             errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -2158,6 +2169,64 @@ fn subquery_comparisons() {
         &["i8"],
     );
     t.sublink("i4 IN (SELECT i8, t FROM t)", col("i4"), &["i8", "t"]);
+    t.quantified_sublink(
+        "i4 < ANY (SELECT i8 FROM t)",
+        "<",
+        false,
+        col("i4"),
+        &["i8"],
+    );
+    t.quantified_sublink(
+        "i4 <> ALL (SELECT i8 FROM t)",
+        "<>",
+        true,
+        col("i4"),
+        &["i8"],
+    );
+    t.quantified_sublink("i4 >= ALL (SELECT n FROM t)", ">=", true, col("i4"), &["n"]);
+    t.quantified_sublink("t < ANY (SELECT tc FROM t)", "<", false, col("t"), &["tc"]);
+    t.quantified_sublink(
+        "i4 < ANY (SELECT i8, t FROM t)",
+        "<",
+        false,
+        col("i4"),
+        &["i8", "t"],
+    );
+    t.quantified_sublink(
+        "(i4, t) <> ALL (SELECT i8, vc FROM t)",
+        "<>",
+        true,
+        row(vec![col("i4"), col("t")]),
+        &["i8", "vc"],
+    );
+    t.quantified_sublink(
+        "(i4, t) = ALL (SELECT i8, vc FROM t)",
+        "=",
+        true,
+        row(vec![col("i4"), col("t")]),
+        &["i8", "vc"],
+    );
+    t.quantified_sublink(
+        "(i4, t) <> ANY (SELECT i8, vc FROM t)",
+        "<>",
+        false,
+        row(vec![col("i4"), col("t")]),
+        &["i8", "vc"],
+    );
+    t.quantified_sublink(
+        "(i4, t) < ANY (SELECT i8, vc FROM t)",
+        "<",
+        false,
+        row(vec![col("i4"), col("t")]),
+        &["i8", "vc"],
+    );
+    t.quantified_sublink(
+        "(i4, t) >= ALL (SELECT n, tc FROM t)",
+        ">=",
+        true,
+        row(vec![col("i4"), col("t")]),
+        &["n", "tc"],
+    );
     t.done();
 }
 
@@ -2270,7 +2339,11 @@ fn catalog_hooks() {
         format!(
             "{}|{volatility}|{}",
             if info.strict { "t" } else { "f" },
-            if info.leakproof { "t" } else { "f" }
+            if typer.proc_row(oid).unwrap().proleakproof {
+                "t"
+            } else {
+                "f"
+            }
         )
     };
     t.catalog(
@@ -2348,8 +2421,8 @@ fn catalog_hooks() {
 }
 
 /// The column list `AS name(aliases)` of a function in FROM.
-fn aliases(names: &[&str], ordinality: bool) -> turso_ast::TableCallColumns {
-    turso_ast::TableCallColumns {
+fn aliases(names: &[&str], ordinality: bool) -> FromColumns {
+    FromColumns {
         ordinality,
         aliases: names
             .iter()
@@ -2360,7 +2433,7 @@ fn aliases(names: &[&str], ordinality: bool) -> turso_ast::TableCallColumns {
 }
 
 /// The column definition list `AS name(column type [COLLATE collation], ..)`.
-fn definitions(columns: &[(&str, &str, Option<&str>)]) -> turso_ast::TableCallColumns {
+fn definitions(columns: &[(&str, &str, Option<&str>)]) -> FromColumns {
     let definitions = columns
         .iter()
         .map(|(name, type_name, collation)| turso_ast::ColumnDefinition {
@@ -2377,7 +2450,7 @@ fn definitions(columns: &[(&str, &str, Option<&str>)]) -> turso_ast::TableCallCo
                 .collect(),
         })
         .collect();
-    turso_ast::TableCallColumns {
+    FromColumns {
         ordinality: false,
         aliases: vec![],
         definitions,
@@ -2623,7 +2696,7 @@ fn catalog_lookups() {
     );
     // PostgreSQL casts to the polymorphic type anyarray here, which the typer cannot do.
     assert_eq!(
-        dialect_error(&typer.foreign_key_cast_type(2277).unwrap_err()).code,
+        PgError::expect(&typer.foreign_key_cast_type(2277).unwrap_err()).code,
         errcodes::ERRCODE_FEATURE_NOT_SUPPORTED
     );
     // The server's default search_path, "$user", public, gives pg_catalog and public.

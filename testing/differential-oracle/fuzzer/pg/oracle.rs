@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use sql_gen::{AvoidedGaps, KnownGap};
 
 use super::engine::{Outcome, Row, StepResult};
+use crate::divergence::{Divergence, Failure, RowsDifference, error_class};
 
 /// A pair of SQLSTATEs that the oracle accepts although they differ, because
 /// tursopg has a known gap there.
@@ -69,7 +70,7 @@ pub enum Verdict {
     /// does not fix which rows it returns, so both results are correct.
     Warning(String),
     /// The engines disagree.
-    Mismatch(String),
+    Mismatch(Failure),
 }
 
 /// Compare the results of statement `sql`. `unordered_limit` tells that the
@@ -90,14 +91,21 @@ pub fn compare_steps(
         avoided,
     );
     if postgres.tx != turso.tx {
-        let outcome_note = match &verdict {
-            Verdict::Mismatch(reason) => format!("\n{reason}"),
-            Verdict::Match | Verdict::KnownGap(_) | Verdict::Warning(_) => String::new(),
-        };
-        return Verdict::Mismatch(format!(
-            "transaction state differs: postgres {:?}, tursopg {:?}{outcome_note}",
+        let states = format!(
+            "transaction state differs: postgres {:?}, tursopg {:?}",
             postgres.tx, turso.tx
-        ));
+        );
+        return Verdict::Mismatch(match verdict {
+            // The results differ too. They are the failure: an error of one
+            // engine alone is what gives that engine another state.
+            Verdict::Mismatch(failure) => {
+                let reason = format!("{states}\n{failure}");
+                Failure::new(failure.divergence, reason)
+            }
+            Verdict::Match | Verdict::KnownGap(_) | Verdict::Warning(_) => {
+                Failure::new(Divergence::TransactionState, states)
+            }
+        });
     }
     verdict
 }
@@ -112,12 +120,15 @@ fn compare_outcomes(
     match (postgres, turso) {
         (Outcome::Command, Outcome::Command) => Verdict::Match,
         (Outcome::Rows(postgres_rows), Outcome::Rows(turso_rows)) => {
-            match compare_row_multisets(postgres_rows, turso_rows) {
+            match row_multiset_difference(postgres_rows, turso_rows) {
                 None => Verdict::Match,
                 Some(diff) if unordered_limit && postgres_rows.len() == turso_rows.len() => {
                     Verdict::Warning(format!("LIMIT without a unique ORDER BY: {diff}"))
                 }
-                Some(diff) => Verdict::Mismatch(format!("rows differ: {diff}")),
+                Some(diff) => Verdict::Mismatch(Failure::new(
+                    Divergence::Rows(diff.class()),
+                    format!("rows differ: {diff}"),
+                )),
             }
         }
         (
@@ -135,20 +146,92 @@ fn compare_outcomes(
             }
             match known_sqlstate_gap(sql, postgres_code, turso_code, avoided) {
                 Some(gap) => Verdict::KnownGap(gap),
-                None => Verdict::Mismatch(format!(
-                    "SQLSTATE differs: postgres {}, tursopg {}",
-                    describe(postgres),
-                    describe(turso)
+                None => Verdict::Mismatch(Failure::new(
+                    Divergence::ErrorCodes {
+                        turso: turso_code.clone(),
+                        reference: postgres_code.clone(),
+                    },
+                    format!(
+                        "SQLSTATE differs: postgres {}, tursopg {}",
+                        describe(postgres),
+                        describe(turso)
+                    ),
                 )),
             }
         }
         (Outcome::Command | Outcome::Rows(_) | Outcome::Error { .. }, _) => {
-            Verdict::Mismatch(format!(
-                "outcome differs: postgres {}, tursopg {}",
-                describe(postgres),
-                describe(turso)
+            let divergence = match (postgres, turso) {
+                (Outcome::Error { sqlstate, message }, _) => {
+                    Divergence::ReferenceError(class_of_error(sqlstate, message))
+                }
+                (_, Outcome::Error { sqlstate, message }) => {
+                    Divergence::TursoError(class_of_error(sqlstate, message))
+                }
+                (Outcome::Command | Outcome::Rows(_), Outcome::Command | Outcome::Rows(_)) => {
+                    Divergence::ResultKind
+                }
+            };
+            Verdict::Mismatch(Failure::new(
+                divergence,
+                format!(
+                    "outcome differs: postgres {}, tursopg {}",
+                    describe(postgres),
+                    describe(turso)
+                ),
             ))
         }
+    }
+}
+
+/// The class of an error that one engine alone gives: the SQLSTATE and the
+/// words of the message. The message of tursopg says what it does not
+/// support.
+fn class_of_error(sqlstate: &str, message: &str) -> String {
+    format!("{sqlstate} {}", error_class(message))
+}
+
+/// Whether the outcome of a statement on tursopg alone rules out the
+/// divergence `target` for the statement: [`compare_steps`] does not give
+/// `target` with that outcome, whatever PostgreSQL does. The shrinker runs
+/// tursopg first, and a statement that is ruled out needs no run on the
+/// server.
+///
+/// `turso` runs the statement. It is not called for a divergence that the
+/// outcome of tursopg does not decide, such as tables that differ after the
+/// statement. `false` says nothing.
+pub(super) fn turso_rules_out(
+    target: &Divergence,
+    turso: impl FnOnce() -> Option<Outcome>,
+) -> bool {
+    match target {
+        Divergence::TursoError(class) => turso().is_some_and(|outcome| match outcome {
+            Outcome::Error { sqlstate, message } => *class != class_of_error(&sqlstate, &message),
+            Outcome::Command | Outcome::Rows(_) => true,
+        }),
+        Divergence::ErrorCodes { turso: code, .. } => {
+            turso().is_some_and(|outcome| match outcome {
+                Outcome::Error { sqlstate, .. } => *code != sqlstate,
+                Outcome::Command | Outcome::Rows(_) => true,
+            })
+        }
+        // Two errors give `ErrorCodes` or no failure.
+        Divergence::ReferenceError(_) | Divergence::ResultKind => {
+            turso().is_some_and(|outcome| matches!(outcome, Outcome::Error { .. }))
+        }
+        Divergence::Rows(_) => turso().is_some_and(|outcome| !matches!(outcome, Outcome::Rows(_))),
+        Divergence::TursoRefusal(_)
+        | Divergence::ReferenceRefusal(_)
+        | Divergence::Tables(_)
+        | Divergence::TransactionState
+        | Divergence::ForeignKeys
+        | Divergence::Schema
+        | Divergence::Integrity
+        | Divergence::Reexecution
+        | Divergence::Unnesting
+        | Divergence::MaterializedView
+        | Divergence::Panic(_)
+        | Divergence::Harness
+        | Divergence::SkippedExpression(_) => false,
     }
 }
 
@@ -179,10 +262,45 @@ fn describe(outcome: &Outcome) -> String {
 /// The largest number of differing rows that a message lists for each engine.
 const MAX_LISTED_ROWS: usize = 10;
 
+/// How two row sets differ as multisets.
+pub(super) struct RowMultisetDifference<'a> {
+    postgres_rows: usize,
+    turso_rows: usize,
+    /// The rows that tursopg lacks, sorted, each as often as it lacks them.
+    only_postgres: Vec<&'a Row>,
+    /// The rows that PostgreSQL lacks.
+    only_turso: Vec<&'a Row>,
+}
+
+impl RowMultisetDifference<'_> {
+    /// The class of the difference, for the signature of the failure.
+    pub(super) fn class(&self) -> RowsDifference {
+        RowsDifference::of_text_rows(&self.only_turso, &self.only_postgres)
+    }
+}
+
+impl std::fmt::Display for RowMultisetDifference<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list =
+            |rows: &[&Row]| list_rows(&rows.iter().map(|row| format_row(row)).collect::<Vec<_>>());
+        write!(
+            f,
+            "postgres has {} row(s), tursopg has {}\n  only in postgres: {}\n  only in tursopg:  {}",
+            self.postgres_rows,
+            self.turso_rows,
+            list(&self.only_postgres),
+            list(&self.only_turso)
+        )
+    }
+}
+
 /// Compare two row sets as multisets: the order of the rows does not matter,
 /// but how often each row occurs does. Returns `None` when they are equal,
-/// else a description of the rows that only one engine returned.
-pub fn compare_row_multisets(postgres: &[Row], turso: &[Row]) -> Option<String> {
+/// else the rows that only one engine returned.
+pub(super) fn row_multiset_difference<'a>(
+    postgres: &'a [Row],
+    turso: &'a [Row],
+) -> Option<RowMultisetDifference<'a>> {
     let mut counts: BTreeMap<&Row, i64> = BTreeMap::new();
     for row in postgres {
         *counts.entry(row).or_default() += 1;
@@ -190,13 +308,11 @@ pub fn compare_row_multisets(postgres: &[Row], turso: &[Row]) -> Option<String> 
     for row in turso {
         *counts.entry(row).or_default() -= 1;
     }
-    let only_in = |sign: i64| -> Vec<String> {
+    let only_in = |sign: i64| -> Vec<&'a Row> {
         counts
             .iter()
             .filter(|(_, count)| count.signum() == sign)
-            .flat_map(|(row, count)| {
-                std::iter::repeat_n(format_row(row), count.unsigned_abs() as usize)
-            })
+            .flat_map(|(row, count)| std::iter::repeat_n(*row, count.unsigned_abs() as usize))
             .collect()
     };
     let only_postgres = only_in(1);
@@ -204,13 +320,18 @@ pub fn compare_row_multisets(postgres: &[Row], turso: &[Row]) -> Option<String> 
     if only_postgres.is_empty() && only_turso.is_empty() {
         return None;
     }
-    Some(format!(
-        "postgres has {} row(s), tursopg has {}\n  only in postgres: {}\n  only in tursopg:  {}",
-        postgres.len(),
-        turso.len(),
-        list_rows(&only_postgres),
-        list_rows(&only_turso)
-    ))
+    Some(RowMultisetDifference {
+        postgres_rows: postgres.len(),
+        turso_rows: turso.len(),
+        only_postgres,
+        only_turso,
+    })
+}
+
+/// A description of how two row sets differ as multisets, or `None` when
+/// they are equal.
+pub fn compare_row_multisets(postgres: &[Row], turso: &[Row]) -> Option<String> {
+    row_multiset_difference(postgres, turso).map(|difference| difference.to_string())
 }
 
 fn list_rows(rows: &[String]) -> String {
@@ -321,6 +442,40 @@ mod tests {
             compare(&postgres, &turso_two_rows, true),
             Verdict::Mismatch(_)
         ));
+    }
+
+    #[test]
+    fn an_error_of_one_engine_keeps_its_kind_when_the_transaction_states_differ() {
+        // Inside BEGIN, an error aborts the transaction of its engine only.
+        let verdict = compare_steps(
+            "SELECT 0 FROM t NATURAL JOIN t t4",
+            &step(rows(&[]), TxState::Active),
+            &step(error("0A000"), TxState::Aborted),
+            false,
+            &AvoidedGaps::all(),
+        );
+        let Verdict::Mismatch(failure) = verdict else {
+            panic!("{verdict:?}");
+        };
+        assert!(
+            matches!(failure.divergence, Divergence::TursoError(_)),
+            "{:?}",
+            failure.divergence
+        );
+        assert!(failure.reason.starts_with("transaction state differs: "));
+
+        // The results agree, so the states are the failure.
+        let verdict = compare_steps(
+            "COMMIT",
+            &step(Outcome::Command, TxState::Idle),
+            &step(Outcome::Command, TxState::Active),
+            false,
+            &AvoidedGaps::all(),
+        );
+        let Verdict::Mismatch(failure) = verdict else {
+            panic!("{verdict:?}");
+        };
+        assert!(matches!(failure.divergence, Divergence::TransactionState));
     }
 
     /// Compare the errors of `sql`, with an aborted transaction on both
@@ -460,6 +615,90 @@ mod tests {
             false,
         );
         assert!(matches!(verdict, Verdict::Mismatch(_)), "{verdict:?}");
+    }
+
+    /// The outcomes of the two engines for the tests of
+    /// [`turso_rules_out`]: each kind, and two of each kind that differ.
+    fn outcomes() -> Vec<Outcome> {
+        vec![
+            Outcome::Command,
+            rows(&[&[Some("1")]]),
+            rows(&[&[Some("2")]]),
+            error("22012"),
+            error("22003"),
+            error("42601"),
+        ]
+    }
+
+    #[test]
+    fn the_outcome_of_tursopg_never_rules_out_the_divergence_of_the_comparison() {
+        for postgres in outcomes() {
+            for turso in outcomes() {
+                let verdict = compare(
+                    &step(postgres.clone(), TxState::Idle),
+                    &step(turso.clone(), TxState::Idle),
+                    false,
+                );
+                let Verdict::Mismatch(failure) = verdict else {
+                    continue;
+                };
+                assert!(
+                    !turso_rules_out(&failure.divergence, || Some(turso.clone())),
+                    "{postgres:?} and {turso:?} give {:?}",
+                    failure.divergence
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_outcome_of_tursopg_rules_out_each_divergence_that_needs_another_outcome() {
+        // Each divergence of a pair of outcomes, with each outcome of
+        // tursopg: it is ruled out when no outcome of PostgreSQL gives it.
+        let mut ruled_out = 0;
+        for postgres in outcomes() {
+            for turso in outcomes() {
+                let verdict = compare(
+                    &step(postgres.clone(), TxState::Idle),
+                    &step(turso.clone(), TxState::Idle),
+                    false,
+                );
+                let Verdict::Mismatch(failure) = verdict else {
+                    continue;
+                };
+                for other in outcomes() {
+                    let possible = outcomes().into_iter().any(|postgres| {
+                        let verdict = compare(
+                            &step(postgres, TxState::Idle),
+                            &step(other.clone(), TxState::Idle),
+                            false,
+                        );
+                        matches!(verdict, Verdict::Mismatch(f) if f.divergence == failure.divergence)
+                    });
+                    let rules_out = turso_rules_out(&failure.divergence, || Some(other.clone()));
+                    // A rows difference has a class, and the rows of
+                    // tursopg alone do not decide the class.
+                    if !matches!(failure.divergence, Divergence::Rows(_)) {
+                        assert_eq!(
+                            rules_out, !possible,
+                            "{:?} with the tursopg outcome {other:?}",
+                            failure.divergence
+                        );
+                    }
+                    assert!(!rules_out || !possible);
+                    ruled_out += usize::from(rules_out);
+                }
+            }
+        }
+        assert!(ruled_out > 20, "{ruled_out}");
+    }
+
+    #[test]
+    fn a_divergence_that_tursopg_does_not_decide_needs_no_run_of_tursopg() {
+        let tables = Divergence::Tables(RowsDifference::Columns);
+        assert!(!turso_rules_out(&tables, || panic!("tursopg ran")));
+        // Without an outcome of tursopg, nothing is ruled out.
+        assert!(!turso_rules_out(&Divergence::ResultKind, || None));
     }
 
     #[test]

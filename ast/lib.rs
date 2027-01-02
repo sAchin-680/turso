@@ -10,7 +10,7 @@ pub use typed::{
     TypeMod, Typed, Unresolved, ValueType, WholeRow,
 };
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::{any::Any, num::NonZeroU32, sync::Arc};
 
 use crate::keyword::is_quotable_keyword;
 use strum_macros::{EnumIter, EnumString};
@@ -233,43 +233,11 @@ pub enum Stmt {
     /// `GRANT`: privileges on relations for roles. Not SQLite syntax; a
     /// frontend with roles translates its own GRANT into this.
     Grant(Grant),
-    /// `CREATE [OR REPLACE] FUNCTION`: a function that a user defines. Not
-    /// SQLite syntax; a frontend with such functions translates its own
-    /// statement into this. The dialect's catalog stores the function.
-    CreateFunction {
-        /// `OR REPLACE`
-        or_replace: bool,
-        /// The function's name, with the schema that the statement names.
-        name: QualifiedName,
-        /// The number of parameters. A schema has one function of a name
-        /// for each number of parameters.
-        argument_count: usize,
-        /// The expression that a call of the function computes, with the
-        /// parameters of the function as numbered parameters. The engine
-        /// checks that it can compile the expression in place of a call.
-        body: Box<Expr>,
-        /// The declared parameter and result types. None in SQLite, and when the types are
-        /// known only at a call, as for a parameter of type `anyelement`.
-        types: Option<FunctionTypes>,
-        /// The text of the statement in the frontend's syntax. The engine
-        /// does not read it; the dialect stores it.
-        sql: String,
-    },
-    /// `DROP FUNCTION`. Not SQLite syntax; a frontend with functions that
-    /// users define translates its own DROP FUNCTION into this.
-    DropFunction {
-        /// `IF EXISTS`
-        if_exists: bool,
-        /// The functions to drop, as the statement names them.
-        functions: Vec<FunctionSignature>,
-    },
     /// A statement that only the dialect's catalog knows, such as PostgreSQL's
-    /// `CREATE TYPE` or `CREATE DOMAIN`. The engine only gives it a write transaction,
-    /// the catalog's instructions and a new schema cookie.
-    DialectCatalog {
-        /// The statement text as the frontend got it. The catalog parses it again.
-        sql: String,
-    },
+    /// `CREATE TYPE` or `CREATE DOMAIN`. The engine only gives it the catalog's instructions and,
+    /// if it changes the catalog, a write transaction and a new schema cookie.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    DialectCatalog(DialectStatement),
     /// `DELETE`
     Delete {
         /// CTE
@@ -463,6 +431,11 @@ pub struct TableInternalId(usize);
 impl TableInternalId {
     /// used in generated columns to signify "the table that the column belongs to"
     pub const SELF_TABLE: Self = Self(0);
+    /// The OLD row in the typed WHEN condition of a trigger, which reads no other table than the
+    /// OLD and NEW rows.
+    pub const OLD_ROW: Self = Self(1);
+    /// The NEW row in the typed WHEN condition of a trigger.
+    pub const NEW_ROW: Self = Self(2);
 
     pub const fn is_self_table(&self) -> bool {
         self.0 == 0
@@ -515,6 +488,10 @@ pub trait ColumnTypes {
     /// The tables of the queries around the subquery behind an [Expr::SubqueryResult] that the
     /// subquery and the subqueries in it read.
     fn subquery_outer_tables(&self, subquery_id: TableInternalId) -> Vec<TableInternalId>;
+
+    /// Whether the subquery behind an [Expr::SubqueryResult], or a subquery in it, calls a
+    /// volatile function, such as `nextval('s')`.
+    fn subquery_calls_volatile_function(&self, subquery_id: TableInternalId) -> bool;
 }
 
 /// SQL expression
@@ -716,7 +693,8 @@ pub enum Expr {
         /// and the reason they are not included in the [SubqueryType] enum is so that
         /// we don't have to clone this Box.
         lhs: Option<Box<Expr>>,
-        /// Whether the IN subquery is a NOT IN subquery.
+        /// The result when the IN subquery has no row: true for NOT IN and for
+        /// `x op ALL (subquery)`. A row that decides the result gives the opposite value.
         not_in: bool,
         /// The type of subquery.
         query_type: SubqueryType,
@@ -879,6 +857,8 @@ pub enum SubqueryType {
     Array { result_reg: usize },
     /// IN subquery; result is stored in an ephemeral index.
     /// Example: `x <NOT> IN (SELECT ...)`
+    /// A typed `x op ANY (subquery)` is an IN whose tests use `op`. `x op ALL (subquery)` is one
+    /// with [SubqueryRowTest::all_rows].
     In {
         cursor_id: usize,
         /// Affinity string used by the IN operator probe and ephemeral materialization.
@@ -891,12 +871,102 @@ pub enum SubqueryType {
         /// a search of the ephemeral index cannot run the operator. No other index is searched
         /// with the stored values then. Example: `float8_col IN (SELECT float4_col ..)`.
         scan: bool,
+        row_test: SubqueryRowTest,
     },
+}
+
+/// How the column tests of a typed [SubqueryType::In] give its result.
+/// The default is that of IN and NOT IN: a row whose column tests are all true decides the result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SubqueryRowTest {
+    pub columns: SubqueryColumnTests,
+    /// The comparison is `x op ALL (subquery)`: the test of each row must be true, so a row whose
+    /// test is false decides the result, not a row whose test is true.
+    pub all_rows: bool,
+}
+
+/// How the column tests of one row of a typed [SubqueryType::In] give the test of that row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SubqueryColumnTests {
+    /// The AND of the column tests.
+    /// Example: `(a, b) = ANY (SELECT x, y ..)` tests `a = x AND b = y`.
+    #[default]
+    All,
+    /// The OR of the column tests.
+    /// Example: `(a, b) <> ANY (SELECT x, y ..)` tests `a <> x OR b <> y`.
+    Any,
+    /// The first pair of columns that is not equal decides, as in the row comparison
+    /// `(a, b) < (x, y)`. The function of each column test is the btree comparison function of
+    /// the pair (pg_amproc support function 1), which returns a negative, zero or positive
+    /// integer. The strategy is not `Equal`.
+    /// Example: `(a, b) < ANY (SELECT x, y ..)` is true for the row (1, 9) when `a` is 1 and `b`
+    /// is 2.
+    Order(typed::Strategy),
 }
 
 impl Expr {
     pub fn into_boxed(self) -> Box<Expr> {
         Box::new(self)
+    }
+
+    /// Whether this node is a subquery that is not bound yet. Does not look at its children.
+    pub fn is_subquery(&self) -> bool {
+        // Do not add a `_` arm. A new kind of node must not compile until this match has it.
+        match self {
+            Expr::Exists(..)
+            | Expr::InSelect { .. }
+            | Expr::InTable { .. }
+            | Expr::Subquery(..) => true,
+            Expr::Unresolved(node) => match &**node {
+                Unresolved::ArraySubLink(_) => true,
+                // A subquery on the right side is a child: `Expr::Subquery`.
+                Unresolved::Quantified { .. } | Unresolved::QuantifiedSubLink { .. } => false,
+                Unresolved::Operator { .. }
+                | Unresolved::BooleanTest { .. }
+                | Unresolved::NullIf { .. }
+                | Unresolved::Coalesce(..)
+                | Unresolved::MinMax { .. }
+                | Unresolved::BetweenSymmetric { .. }
+                | Unresolved::Row(..)
+                | Unresolved::Array(..)
+                | Unresolved::WholeRow(..)
+                | Unresolved::BitString(..)
+                | Unresolved::SqlValueFunction { .. }
+                | Unresolved::Subscript { .. }
+                | Unresolved::FieldSelect { .. }
+                | Unresolved::SqlSyntaxCall(..) => false,
+            },
+            Expr::Between { .. }
+            | Expr::Binary(..)
+            | Expr::Register { .. }
+            | Expr::AggregateOfEnclosingQuery { .. }
+            | Expr::Case { .. }
+            | Expr::Cast { .. }
+            | Expr::Collate(..)
+            | Expr::DoublyQualified(..)
+            | Expr::FunctionCall { .. }
+            | Expr::FunctionCallStar { .. }
+            | Expr::MergedColumn(..)
+            | Expr::Id(..)
+            | Expr::Column { .. }
+            | Expr::RowId { .. }
+            | Expr::InList { .. }
+            | Expr::IsNull(..)
+            | Expr::Like { .. }
+            | Expr::Literal(..)
+            | Expr::Name(..)
+            | Expr::NotNull(..)
+            | Expr::Parenthesized(..)
+            | Expr::Qualified(..)
+            | Expr::Raise(..)
+            | Expr::Unary(..)
+            | Expr::Parameter(..)
+            | Expr::SubqueryResult { .. }
+            | Expr::Default
+            | Expr::Typed(..) => false,
+        }
     }
 
     pub fn unary(operator: UnaryOperator, expr: Expr) -> Expr {
@@ -1375,9 +1445,10 @@ pub enum As {
     ImplicitColumnName(Name),
     /// The name, as written, of a column reference that a rewrite replaced
     /// before planning, such as a trigger's `NEW.x` or `OLD.x` (not
-    /// serialized to SQL). A FROM subquery or a CTE names its column by it,
-    /// as it names a column reference by its name as written. It is not an
-    /// alias: ORDER BY terms do not match it.
+    /// serialized to SQL). A FROM subquery and a CTE name their column by
+    /// it, as they name a column reference by its name as written, and a
+    /// typed statement names its result column by it. It is not an alias:
+    /// ORDER BY terms do not match it.
     ReplacedColumnName(Name),
 }
 
@@ -1419,14 +1490,8 @@ pub struct JoinedSelectTable {
 pub enum SelectTable {
     /// table
     Table(QualifiedName, Option<As>, Option<Indexed>),
-    /// table function call. The last field has what PostgreSQL writes
-    /// after the call besides the alias. The SQLite parser writes None.
-    TableCall(
-        QualifiedName,
-        Vec<Box<Expr>>,
-        Option<As>,
-        Option<Box<TableCallColumns>>,
-    ),
+    /// SQLite's call of a table-valued function. The PostgreSQL parser writes [Self::RowsFrom].
+    TableCall(QualifiedName, Vec<Box<Expr>>, Option<As>),
     /// `SELECT` subquery
     Select {
         select: Select,
@@ -1438,18 +1503,35 @@ pub enum SelectTable {
     },
     /// subquery
     Sub(FromClause, Option<As>),
+    /// The functions of a FROM item in PostgreSQL. Only the PostgreSQL parser writes it.
+    ///
+    /// The code that checks or rewrites stored views and triggers never sees it. That code reads
+    /// only SQL text that the SQLite parser reads. PostgreSQL mode has no views, and it keeps a
+    /// trigger function as source text in pg_proc.
+    RowsFrom(Box<RowsFrom>),
 }
 
-/// The clauses of a function in FROM that name or add its columns
-/// (PostgreSQL's RangeFunction).
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+/// The functions of one FROM item, which run side by side (PostgreSQL's RangeFunction).
+/// `FROM f(..)` is `ROWS FROM (f(..))`, with one call.
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct TableCallColumns {
+pub struct RowsFrom {
+    /// At least one call.
+    pub calls: Vec<RowsFromCall>,
+    pub alias: Option<As>,
     /// `WITH ORDINALITY`: one more column, the number of the row.
     pub ordinality: bool,
-    /// The column alias list `AS t(a, b)`.
+    /// The column alias list `AS t(a, b)`, across the columns of all calls.
     pub aliases: Vec<Name>,
-    /// The column definition list `AS t(a int, b text)`, for a function that
+}
+
+/// One call of a [RowsFrom].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RowsFromCall {
+    /// [Expr::FunctionCall] from the parser, then the [Typed::Func] node of the function.
+    pub call: Expr,
+    /// The column definition list `f() AS (a int, b text)`, for a function that
     /// returns `record`.
     pub definitions: Vec<ColumnDefinition>,
 }
@@ -1718,6 +1800,51 @@ impl Name {
     }
 }
 
+/// A statement in the syntax of a frontend, for the dialect's catalog.
+#[derive(Clone)]
+pub struct DialectStatement {
+    sql: String,
+    /// What the frontend parsed `sql` into. A frontend must not put a result in it that
+    /// depends on the schema, because the schema can change before the engine compiles the
+    /// statement. The catalog finds such results each time the engine compiles the statement.
+    parsed: Arc<dyn Any + Send + Sync>,
+}
+
+impl DialectStatement {
+    pub fn new(sql: String, parsed: impl Any + Send + Sync) -> Self {
+        Self {
+            sql,
+            parsed: Arc::new(parsed),
+        }
+    }
+
+    /// The text of the statement.
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// The parsed statement. None if the frontend made it with another type.
+    pub fn parsed<T: Any>(&self) -> Option<&T> {
+        self.parsed.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for DialectStatement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DialectStatement").field(&self.sql).finish()
+    }
+}
+
+/// Two statements with the same text are equal, because a frontend parses the same text into the
+/// same statement.
+impl PartialEq for DialectStatement {
+    fn eq(&self, other: &Self) -> bool {
+        self.sql == other.sql
+    }
+}
+
+impl Eq for DialectStatement {}
+
 /// The declared types of a function that `CREATE FUNCTION` makes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1726,17 +1853,6 @@ pub struct FunctionTypes {
     pub parameters: Vec<DialectType>,
     /// The type of the result.
     pub result: DialectType,
-}
-
-/// A function that `DROP FUNCTION` names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct FunctionSignature {
-    /// The function's name, with the schema that the statement names.
-    pub name: QualifiedName,
-    /// The types of the parameters, as the statement names them, or None
-    /// when the statement lists none, as in `DROP FUNCTION f`.
-    pub argument_types: Option<Vec<String>>,
 }
 
 /// Qualified name
@@ -2937,6 +3053,22 @@ pub struct FrameClause {
     pub exclude: Option<FrameExclude>,
 }
 
+impl FrameClause {
+    /// The frame's offsets. `ROWS 2 PRECEDING` has one, `ROWS CURRENT ROW` has none.
+    pub fn offsets(&self) -> impl Iterator<Item = &Expr> {
+        std::iter::once(&self.start)
+            .chain(&self.end)
+            .filter_map(FrameBound::offset)
+    }
+
+    /// Same as [Self::offsets], but you can change them.
+    pub fn offsets_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        std::iter::once(&mut self.start)
+            .chain(&mut self.end)
+            .filter_map(FrameBound::offset_mut)
+    }
+}
+
 /// Frame modes
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -2963,6 +3095,24 @@ pub enum FrameBound {
     UnboundedFollowing,
     /// `UNBOUNDED PRECEDING`
     UnboundedPreceding,
+}
+
+impl FrameBound {
+    /// The 1 in `1 PRECEDING`. None for `CURRENT ROW` and `UNBOUNDED`.
+    pub fn offset(&self) -> Option<&Expr> {
+        match self {
+            Self::Preceding(offset) | Self::Following(offset) => Some(offset),
+            Self::CurrentRow | Self::UnboundedFollowing | Self::UnboundedPreceding => None,
+        }
+    }
+
+    /// Same as [Self::offset], but you can change it.
+    pub fn offset_mut(&mut self) -> Option<&mut Expr> {
+        match self {
+            Self::Preceding(offset) | Self::Following(offset) => Some(offset),
+            Self::CurrentRow | Self::UnboundedFollowing | Self::UnboundedPreceding => None,
+        }
+    }
 }
 
 /// Frame exclusions

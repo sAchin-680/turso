@@ -2,10 +2,11 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd,
-    ChangeColumn, CmdContext, DropColumn, DropOfColumnReason, NewOwner, Refusal, RenameColumn,
-    RenameTable, RewrittenTrigger, RewrittenView, StoredNames, TableChange,
+    ChangeColumn, CmdContext, ConstraintIndexName, DropColumn, DropOfColumnReason, NewOwner,
+    Refusal, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, StoredNames, TableChange,
     TempTriggerOfRenamedTable,
 };
+use crate::error::ErrorAction;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
 use crate::schema::RelationKind;
@@ -28,8 +29,8 @@ use crate::{
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
-        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, Table, UniqueSet,
-        EXPR_INDEX_SENTINEL,
+        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, SqliteTriggerData, Table,
+        UniqueSet, EXPR_INDEX_SENTINEL,
     },
     storage::pager::CreateBTreeFlags,
     translate::{
@@ -54,7 +55,7 @@ use crate::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, ProgramBuilder},
         insn::{
-            to_u32, AddConstraintData, Cookie, DropColumnData, Insn, RegisterOrLiteral,
+            to_u32, AddConstraintData, Cookie, DropColumnData, HaltError, Insn, RegisterOrLiteral,
             SetColumnData,
         },
     },
@@ -308,13 +309,7 @@ fn emit_halt_if_table_has_rows(
     message: &str,
 ) -> Result<()> {
     emit_if_table_has_rows(program, original_btree, database_id, |program| {
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: 1,
-            description: message.into(),
-            on_error: crate::vdbe::insn::HaltAction::ABORT,
-            description_reg: None,
-        });
+        program.emit_halt_err(LimboError::SqlError(message.to_string()));
         Ok(())
     })
 }
@@ -407,13 +402,7 @@ fn emit_column_constraints_validation(
                     target_pc: type_passed,
                     value_type,
                 });
-                program.emit_insn(Insn::Halt {
-                    constraint_info: None,
-                    err_code: 1,
-                    description: CompactString::const_new("type mismatch on DEFAULT"),
-                    on_error: crate::vdbe::insn::HaltAction::ABORT,
-                    description_reg: None,
-                });
+                program.emit_halt_err(LimboError::SqlError("type mismatch on DEFAULT".to_string()));
                 program.preassign_label_to_next_insn(type_passed);
             }
 
@@ -431,33 +420,23 @@ fn emit_column_constraints_validation(
             }
 
             if has_notnull && null_is_constraint_error {
-                program.emit_insn(Insn::HaltIfNull {
-                    constraint_info: Some(Box::new(crate::vdbe::insn::ConstraintInfo::not_null(
+                program.emit_halt_err_if_null(
+                    result_reg,
+                    HaltError::not_null(
                         &table.name.key(),
                         column.name.as_str(),
-                    ))),
-                    target_reg: result_reg,
-                    err_code: crate::error::SQLITE_CONSTRAINT_NOTNULL,
-                    description: compact_str::format_compact!(
-                        "{}.{}",
-                        table.name.key(),
-                        column.name
+                        ErrorAction::Abort,
                     ),
-                    on_error: crate::error::ErrorAction::Abort,
-                });
+                );
             } else if has_notnull {
                 let notnull_passed = program.allocate_label();
                 program.emit_insn(Insn::NotNull {
                     reg: result_reg,
                     target_pc: notnull_passed,
                 });
-                program.emit_insn(Insn::Halt {
-                    constraint_info: None,
-                    err_code: 1,
-                    description: CompactString::const_new("NOT NULL constraint failed"),
-                    on_error: crate::vdbe::insn::HaltAction::ABORT,
-                    description_reg: None,
-                });
+                program.emit_halt_err(LimboError::SqlError(
+                    "NOT NULL constraint failed".to_string(),
+                ));
                 program.preassign_label_to_next_insn(notnull_passed);
             }
             Ok(())
@@ -620,10 +599,6 @@ pub(super) fn translate_alter_table(
                 LimboError::UndefinedColumn(format!("no such column: \"{column_name}\""))
             })?;
 
-            // The objects that depend on the column give the error of PostgreSQL, which names
-            // all of them: a foreign key of another table, a generated column and a policy.
-            // This check must come before the refusals below, which have another error for
-            // the same column.
             let table_name_norm = normalize_ident(resolver.schema().ident_rules(), table_name);
             let col_normalized = normalize_ident(resolver.schema().ident_rules(), column_name);
             let owned_sequences = if database_id == crate::MAIN_DB_ID {
@@ -636,34 +611,17 @@ pub(super) fn translate_alter_table(
             } else {
                 Vec::new()
             };
-            let dropped = crate::dialect::DroppedRelation::Column {
-                table: &table_name_norm,
-                column: &col_normalized,
-            };
-            connection.dialect().checks().check_drop_of_used_relation(
+            // The dialect names each object that needs the column, such as a foreign key of another
+            // table. This check must come before the refusals below, which have another error for
+            // the same column.
+            connection.dialect().checks().check_removal(
                 connection,
                 namespace,
-                dropped,
-                &|| {
-                    let sequences = &owned_sequences;
-                    schema::refuse_drop_of_used_sequences(
-                        resolver, connection, namespace, sequences, dropped,
-                    )
+                crate::dialect::Removal::Column {
+                    table: &table_name_norm,
+                    column: &col_normalized,
                 },
             )?;
-
-            // PostgreSQL can drop the only column of a table, but the dialect can refuse to
-            // drop a column that a foreign key references. That refusal must come before the
-            // refusal below.
-            resolver.with_schema(database_id, |schema| {
-                connection.dialect().checks().check_column_removal(
-                    connection,
-                    schema,
-                    namespace.id,
-                    &btree,
-                    dropped_index,
-                )
-            })?;
 
             // Core's error for a column that it cannot remove from the table.
             let refuse_drop = |reason: DropOfColumnReason<'_>| {
@@ -909,7 +867,7 @@ pub(super) fn translate_alter_table(
                 statement: input,
                 names: stored_names,
             };
-            rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)?;
+            change_table_definition(&mut btree, resolver, database_id, &stored_change)?;
             let cmd_context = CmdContext::new(connection, resolver, database_id);
             resolver.catalog.dialect.catalog().emit(
                 program,
@@ -954,7 +912,7 @@ pub(super) fn translate_alter_table(
                     namespace: namespace.id,
                     table: btree.name.key(),
                     column_index: dropped_index,
-                    dialect_sql: btree.dialect_sql.clone(),
+                    stored_definition: btree.stored_definition.clone(),
                 }),
             });
         }
@@ -1073,11 +1031,11 @@ pub(super) fn translate_alter_table(
                     // each existing row. This rewrite only copies old values. A rewrite
                     // that computes generated columns would replace this refusal.
                     emit_if_table_has_rows(program, &original_btree, database_id, |program| {
-                        program.emit_insn(Insn::NotSupported {
-                            message: "ADD COLUMN of a stored generated column on a table \
-                                      that has rows is not supported"
+                        program.emit_halt_err(LimboError::NotSupported(
+                            "ADD COLUMN of a stored generated column on a table that has \
+                             rows is not supported"
                                 .to_string(),
-                        });
+                        ));
                         Ok(())
                     })?;
                 } else {
@@ -1200,7 +1158,7 @@ pub(super) fn translate_alter_table(
                 names: stored_names,
             };
             if let Some(read) =
-                rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)?
+                change_table_definition(&mut btree, resolver, database_id, &stored_change)?
             {
                 // Use the DEFAULT as a reload of the new text reads it, so that the schema
                 // binds the same expression now and after a reload.
@@ -1247,7 +1205,7 @@ pub(super) fn translate_alter_table(
                     column,
                     check_constraints: btree.check_constraints.to_vec(),
                     foreign_keys: btree.foreign_keys.to_vec(),
-                    dialect_sql: btree.dialect_sql.clone(),
+                    stored_definition: btree.stored_definition.clone(),
                 }),
             });
         }
@@ -1310,14 +1268,15 @@ pub(super) fn translate_alter_table(
                     let renamed_db_name = resolver
                         .namespace_name(database_id)
                         .unwrap_or_else(|| "main".to_string());
+                    let old_sql = &SqliteTriggerData::of(&trigger_entry.trigger).sql;
                     let new_sql = rewrite_trigger_sql_for_table_rename(
                         connection.dialect().as_ref(),
-                        &trigger_entry.trigger.sql,
+                        old_sql,
                         table_name,
                         new_name,
                         &renamed_db_name,
                     )?;
-                    if new_sql != trigger_entry.trigger.sql {
+                    if new_sql != *old_sql {
                         temp_triggers_to_rewrite.push(TempTriggerOfRenamedTable {
                             name: trigger_entry.trigger.name.clone(),
                             sql: new_sql,
@@ -1346,6 +1305,7 @@ pub(super) fn translate_alter_table(
                     written_new_name: new_name,
                     is_virtual: false,
                     indexes: &table_indexes,
+                    constraint_index_name: btree.constraint_index_name,
                     stored_old_name: &mangled_table_name,
                     stored_new_name: &mangled_new_name,
                     temp_triggers: &temp_triggers_to_rewrite,
@@ -1387,7 +1347,7 @@ pub(super) fn translate_alter_table(
 
             match body {
                 ast::AlterTableBody::AlterColumn { old, new } => {
-                    if btree.dialect_sql.is_some() {
+                    if btree.stored_definition.is_dialect_text() {
                         return Err(LimboError::NotSupported(
                             "ALTER COLUMN of a table that the dialect stores in its own syntax"
                                 .to_string(),
@@ -1683,9 +1643,10 @@ pub(super) fn translate_alter_table(
                             trigger_entry.trigger.name, missing_table
                         )));
                     }
+                    let old_sql = &SqliteTriggerData::of(&trigger_entry.trigger).sql;
                     match rewrite_trigger_sql_for_column_rename(
                         connection.dialect().as_ref(),
-                        &trigger_entry.trigger.sql,
+                        old_sql,
                         table_name,
                         from,
                         col_name,
@@ -1694,7 +1655,7 @@ pub(super) fn translate_alter_table(
                         resolver,
                     ) {
                         Ok(new_sql) => {
-                            if new_sql != trigger_entry.trigger.sql {
+                            if new_sql != *old_sql {
                                 triggers_to_rewrite.push((
                                     trigger_entry.namespace,
                                     trigger_entry.trigger.name.clone(),
@@ -1936,23 +1897,21 @@ pub(super) fn translate_alter_table(
     Ok(())
 }
 
-/// Applies `change` to the stored text of `btree`. For dialect text, also parses the
-/// new text as a reopen would, and fails the statement if that fails.
-fn rewrite_stored_sql(
+/// Applies `change` to the definition that the catalog keeps for `btree`. When the
+/// catalog keeps one, also reads the new definition as a reopen would, and fails the
+/// statement if that fails.
+fn change_table_definition(
     btree: &mut BTreeTable,
     resolver: &Resolver,
     database_id: usize,
     change: &TableChange<'_>,
 ) -> Result<Option<BTreeTable>> {
     let dialect = resolver.catalog.dialect.as_ref();
-    btree.rewrite_dialect_sql(dialect, change)?;
-    let Some(sql) = &btree.dialect_sql else {
-        return Ok(None);
-    };
-    let read = resolver.with_schema(database_id, |schema| {
-        dialect.parse_table_sql(schema, sql, btree.root_page)
-    })?;
-    Ok(Some(read))
+    let catalog = dialect.catalog();
+    catalog.change_table_definition(dialect, btree, change)?;
+    resolver.with_schema(database_id, |schema| {
+        catalog.own_definition_as_loaded(dialect, schema, btree)
+    })
 }
 
 /// Translates `ALTER COLUMN ... SET/DROP DEFAULT` and `SET/DROP NOT NULL`. SET NOT NULL
@@ -1996,7 +1955,8 @@ fn translate_change_column(
         statement: &statement,
         names: stored_names,
     };
-    let Some(read) = rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)? else {
+    let Some(read) = change_table_definition(&mut btree, resolver, database_id, &stored_change)?
+    else {
         return Err(LimboError::NotSupported(
             "ALTER COLUMN of a table that has no stored text of the dialect".to_string(),
         ));
@@ -2045,7 +2005,7 @@ fn translate_change_column(
             column,
             check_constraints: btree.check_constraints.to_vec(),
             foreign_keys: btree.foreign_keys.to_vec(),
-            dialect_sql: btree.dialect_sql,
+            stored_definition: btree.stored_definition,
         }),
     });
     Ok(())
@@ -2100,7 +2060,7 @@ fn translate_add_constraint(
             automatic_index = Some(automatic);
         }
         ast::TableConstraint::ForeignKey { columns, .. } => {
-            schema::check_foreign_key_columns_exist(&btree, columns)?;
+            schema::check_foreign_key_columns_exist(&btree, columns, resolver)?;
             let dialect = &resolver.catalog.dialect;
             let fk = Arc::new(ForeignKey::from_table_constraint(
                 btree.name.as_str(),
@@ -2108,23 +2068,9 @@ fn translate_add_constraint(
                 next_foreign_key_decl_order(&btree),
                 dialect.facts().schema.supports_namespaces,
                 btree.name.rules(),
-                dialect.facts().foreign_keys.column_count_check,
+                dialect.facts().foreign_keys.columns_check,
             )?);
-            // As for CREATE TABLE, the dialect decides what to do with a
-            // foreign key if its parent table or columns cannot be its key.
-            dialect.checks().check_foreign_key_target(&|| {
-                schema::foreign_key_target_problem(&fk, &btree, false, namespace, resolver)
-            })?;
-            schema::check_references_privilege(&fk, database_id, resolver, connection)?;
-            // PostgreSQL checks the privilege before the types.
-            resolver.with_schema(database_id, |s| {
-                let typer = dialect.typer(Some(s));
-                let Some(parent) = s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-                else {
-                    return Ok(());
-                };
-                schema::check_foreign_key_column_types(typer, &fk, &btree, &parent)
-            })?;
+            schema::check_new_foreign_key(&fk, &btree, false, namespace, resolver, connection)?;
             // The check uses a copy of the table with only the new foreign key,
             // so that it finds the parent rows of that key only. The statement
             // checks the rows also when writes do not check foreign keys. A row
@@ -2148,7 +2094,7 @@ fn translate_add_constraint(
                         .map(|&pos| columns.to_column_reg(pos))
                         .collect();
                     let info = fk_constraint_info(program, resolver, &child, &fk, regs)?;
-                    emit_fk_restrict_halt(program, Some(Box::new(info)))
+                    emit_fk_restrict_halt(program, Some(info))
                 },
             )?;
             btree.foreign_keys.push(fk);
@@ -2208,7 +2154,7 @@ fn translate_add_constraint(
         }
     }
     // The schema gets the constraints as a load of the new table SQL reads them
-    // (`Schema::handle_schema_row`). Then the schema does not change at the
+    // (`Catalog::add_stored_row`). Then the schema does not change at the
     // next load. The load parses the SQL and then resolves the types. When it
     // resolves the types, it drops the UNIQUE set of a PRIMARY KEY that becomes
     // the rowid.
@@ -2217,14 +2163,12 @@ fn translate_add_constraint(
         statement: &statement,
         names: stored_names,
     };
-    btree.rewrite_dialect_sql(resolver.catalog.dialect.as_ref(), &stored_change)?;
+    let dialect = resolver.catalog.dialect.as_ref();
+    let catalog = dialect.catalog();
+    catalog.change_table_definition(dialect, &mut btree, &stored_change)?;
     let stored_table_name = resolver.mangle_name(namespace, btree.name.as_str());
-    let table_sql = btree.stored_sql_as(&stored_table_name);
     let loaded = resolver.with_schema(database_id, |schema| {
-        resolver
-            .catalog
-            .dialect
-            .parse_table_sql(schema, &table_sql, btree.root_page)
+        catalog.table_as_loaded(dialect, schema, &btree, &stored_table_name)
     })?;
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);
@@ -2257,7 +2201,7 @@ fn translate_add_constraint(
             foreign_keys: loaded.foreign_keys,
             check_constraints: loaded.check_constraints,
             automatic_index: automatic_index_data,
-            dialect_sql: btree.dialect_sql,
+            stored_definition: btree.stored_definition,
         }),
     });
     Ok(())
@@ -2281,16 +2225,8 @@ fn emit_unique_index_of_added_set(
         );
     }
     let schema = resolver.schema();
-    // For ALTER TABLE, PostgreSQL's transformIndexConstraint does not look
-    // for the keys in the table. It compares each key with the earlier keys,
-    // and DefineIndex looks for the keys later. So `ADD UNIQUE (zz, zz)`
-    // without a column `zz` fails for the repeated name.
     let checks = resolver.catalog.dialect.checks();
-    for (position, key) in set.columns.iter().enumerate() {
-        if set.names_before(position, table.name.rules()) {
-            checks.check_repeated_key_column(&key.name, set.is_primary_key)?;
-        }
-    }
+    checks.check_key_columns(None, set)?;
     let mut columns = crate::alloc::Vec::try_with_capacity_ext(set.columns.len())?;
     for key in &set.columns {
         let Some((position, column)) = table.get_column(&key.name) else {
@@ -2308,11 +2244,10 @@ fn emit_unique_index_of_added_set(
     // load reads them. In that list, a PRIMARY KEY that becomes the rowid
     // because of its type is still a constraint.
     let stored_table_name = resolver.mangle_name(namespace, table.name.as_str());
-    let table_sql = table.stored_sql_as(&stored_table_name);
-    let loaded = resolver
-        .catalog
-        .dialect
-        .parse_table_sql(schema, &table_sql, table.root_page)?;
+    let dialect = resolver.catalog.dialect.as_ref();
+    let loaded = dialect
+        .catalog()
+        .table_as_loaded(dialect, schema, table, &stored_table_name)?;
     if loaded
         .unique_sets
         .iter()
@@ -2324,23 +2259,36 @@ fn emit_unique_index_of_added_set(
         );
     }
 
-    // SQLite numbers the automatic indexes of a table from 1, in the order
-    // of its UNIQUE and PRIMARY KEY constraints. The new constraint is the
-    // last one, so its index gets the next number.
     let mangled_table_name = resolver.mangle_name(namespace, &table.name.key());
-    let mut number = table_indexes
-        .iter()
-        .filter(|index| index.enforces_constraint())
-        .count()
-        + 1;
-    let row_name = |number: usize| {
-        format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{stored_table_name}_{number}")
+    // The name of the index in the schema, and its name for the catalog
+    // command, which writes the schema row.
+    let (index_name, automatic_index_name) = match table.constraint_index_name {
+        ConstraintIndexName::TableAndNumber => {
+            // SQLite numbers the automatic indexes of a table from 1, in the
+            // order of its UNIQUE and PRIMARY KEY constraints. The new
+            // constraint is the last one, so its index gets the next number.
+            let mut number = table_indexes
+                .iter()
+                .filter(|index| index.enforces_constraint())
+                .count()
+                + 1;
+            let row_name = |number: usize| {
+                format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{stored_table_name}_{number}")
+            };
+            while resolver.with_schema(namespace.database_id, |s| {
+                s.get_object_type(namespace.id, &row_name(number)).is_some()
+            }) {
+                number += 1;
+            }
+            (
+                row_name(number),
+                format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{mangled_table_name}_{number}"),
+            )
+        }
+        ConstraintIndexName::OfConstraint => {
+            (set.index_name().to_owned(), set.index_name().to_owned())
+        }
     };
-    while resolver.with_schema(namespace.database_id, |s| {
-        s.get_object_type(namespace.id, &row_name(number)).is_some()
-    }) {
-        number += 1;
-    }
 
     let root_reg = program.alloc_register();
     program.emit_insn(Insn::CreateBtree {
@@ -2350,7 +2298,7 @@ fn emit_unique_index_of_added_set(
     });
     let index = Arc::new(Index::automatic_from_unique(
         table,
-        (row_name(number), 0),
+        (index_name, 0),
         columns,
         set.conflict_clause,
         &set.columns,
@@ -2371,7 +2319,7 @@ fn emit_unique_index_of_added_set(
     Ok((
         index,
         AutomaticIndex {
-            name: format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{mangled_table_name}_{number}"),
+            name: automatic_index_name,
             root_reg,
         },
     ))
@@ -2716,7 +2664,7 @@ fn reject_change_of_indexed_column_order(
                 index_column.collation
                     != crate::translate::index::column_key_collation(
                         new_column,
-                        index_column.explicit_collation.as_ref(),
+                        index_column.explicit_collation(),
                         dialect.typer(Some(schema)),
                         Some(&resolver.catalog),
                     )?
@@ -3141,6 +3089,8 @@ fn translate_rename_virtual_table(
             written_new_name: new_name.as_str(),
             is_virtual: true,
             indexes: &[],
+            // A virtual table has no index of a constraint.
+            constraint_index_name: ConstraintIndexName::TableAndNumber,
             stored_old_name: &old_name_norm,
             stored_new_name: &new_name_norm,
             temp_triggers: &[],
@@ -3476,15 +3426,17 @@ fn rewrite_trigger_sql_for_column_rename(
     if trigger_database_id == crate::TEMP_DB_ID && is_renaming_trigger_table {
         let rewritten_trigger = crate::schema::Trigger::new(
             trigger_name.name.as_str().to_string(),
-            new_sql.clone(),
             tbl_name.name.as_str().to_string(),
             time,
             new_event,
             for_each_row,
-            new_when_clause.as_deref().cloned(),
-            new_commands.clone(),
             temporary,
             Some(target_database_id),
+            Arc::new(SqliteTriggerData {
+                sql: new_sql.clone(),
+                when_clause: new_when_clause.as_deref().cloned(),
+                commands: new_commands.clone(),
+            }),
         );
         if let Some(bad_column) = validate_trigger_columns_after_drop(
             &rewritten_trigger,
@@ -3572,8 +3524,7 @@ impl TargetQualifiers {
                         }
                     }
                 }
-                ast::SelectTable::Table(name, _, _)
-                | ast::SelectTable::TableCall(name, _, _, _)
+                ast::SelectTable::Table(name, _, _) | ast::SelectTable::TableCall(name, _, _)
                     if !is_cte =>
                 {
                     other_table_has_column |=
@@ -4154,7 +4105,7 @@ impl TriggerColumnRename<'_> {
             ast::SelectTable::Sub(from_clause, _) => {
                 self.joined_tables(from_clause, outer_target_qualifiers)?;
             }
-            ast::SelectTable::TableCall(_, args, _, _) => {
+            ast::SelectTable::TableCall(_, args, _) => {
                 for arg in args {
                     self.expr(
                         arg,
@@ -4164,6 +4115,7 @@ impl TriggerColumnRename<'_> {
                     )?;
                 }
             }
+            ast::SelectTable::RowsFrom(_) => unreachable!("SQLite syntax has no ROWS FROM"),
             ast::SelectTable::Table(_, _, _) => {}
         }
 
@@ -4477,8 +4429,9 @@ fn validate_trigger_columns_after_drop(
         altered_database_id,
     };
 
+    let data = SqliteTriggerData::of(trigger);
     // Validate WHEN clause — NEW/OLD refs resolve against the trigger's owning table
-    if let Some(ref when_expr) = trigger.when_clause {
+    if let Some(ref when_expr) = data.when_clause {
         if check.owning_table_columns.is_some() {
             if let Some(bad) = check.expr(when_expr, &[])? {
                 return Ok(Some(bad));
@@ -4486,7 +4439,7 @@ fn validate_trigger_columns_after_drop(
         }
     }
 
-    for cmd in &trigger.commands {
+    for cmd in &data.commands {
         match cmd {
             ast::TriggerCmd::Update {
                 tbl_name,
@@ -4915,7 +4868,7 @@ impl DropColumnCheck<'_> {
         match select_table {
             ast::SelectTable::Select { select, .. } => self.select(select, &[]),
             ast::SelectTable::Sub(from_clause, _) => self.joined_tables(from_clause, &[]),
-            ast::SelectTable::TableCall(_, args, _, _) => {
+            ast::SelectTable::TableCall(_, args, _) => {
                 for arg in args {
                     if let Some(bad) = self.expr(arg, &[])? {
                         return Ok(Some(bad));
@@ -4923,6 +4876,7 @@ impl DropColumnCheck<'_> {
                 }
                 Ok(None)
             }
+            ast::SelectTable::RowsFrom(_) => unreachable!("SQLite syntax has no ROWS FROM"),
             ast::SelectTable::Table(..) => Ok(None),
         }
     }
@@ -4943,9 +4897,10 @@ impl DropColumnCheck<'_> {
             ast::SelectTable::Table(qualified_name, alias, _) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
-            ast::SelectTable::TableCall(qualified_name, _, alias, _) => {
+            ast::SelectTable::TableCall(qualified_name, _, alias) => {
                 self.qualified_table_visible_columns(qualified_name, alias.as_ref())
             }
+            ast::SelectTable::RowsFrom(_) => unreachable!("SQLite syntax has no ROWS FROM"),
             ast::SelectTable::Select { select, .. } => {
                 collect_select_output_columns(self.resolver.schema().ident_rules(), select)
             }
@@ -5128,6 +5083,7 @@ fn collect_select_table_visible_columns_from_output(
 ) -> Vec<String> {
     match select_table {
         ast::SelectTable::Table(..) | ast::SelectTable::TableCall(..) => Vec::new(),
+        ast::SelectTable::RowsFrom(_) => unreachable!("SQLite syntax has no ROWS FROM"),
         ast::SelectTable::Select { select, .. } => collect_select_output_columns(rules, select),
         ast::SelectTable::Sub(from_clause, _) => {
             collect_from_clause_output_columns(rules, from_clause)
