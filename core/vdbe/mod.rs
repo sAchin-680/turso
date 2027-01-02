@@ -1044,12 +1044,12 @@ pub struct SequenceInnerTxState {
     )>,
     /// The pc of the `SequenceBeginInnerTx` that opened the inner tx. A retry
     /// after a conflict in the inner tx starts again there.
-    pub retry_pc: InsnReference,
+    retry_pc: InsnReference,
     /// The cursors that `OpenWrite` opened while the inner tx was pending. A
     /// retry closes them: they read and write in the inner tx that the retry
     /// rolls back, and `OpenWrite` would use them again instead of opening new
     /// cursors in the new inner tx.
-    pub cursors: Vec<usize>,
+    cursors: Vec<usize>,
 }
 
 /// What a write statement's activity is measured against to tell whether it
